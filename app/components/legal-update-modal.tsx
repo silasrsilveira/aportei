@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { getSupabaseClient } from "@/lib/supabase/client";
-import { LEGAL_VERSIONS, type LegalType } from "@/lib/legal/versions";
+import { LEGAL_VERSIONS, formatVersionDate, type LegalType } from "@/lib/legal/versions";
 
 type LegalUpdateModalProps = {
   isOpen: boolean;
@@ -19,6 +19,14 @@ export function LegalUpdateModal({
   const [acceptedCheckbox, setAcceptedCheckbox] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState("");
+
+  // Reset checkbox when modal opens
+  useEffect(() => {
+    if (isOpen) {
+      setAcceptedCheckbox(false);
+      setError("");
+    }
+  }, [isOpen]);
 
   const handleAccept = async () => {
     if (!acceptedCheckbox) {
@@ -40,34 +48,77 @@ export function LegalUpdateModal({
       const userId = user.user.id;
       const now = new Date().toISOString();
 
-      // Insert legal acceptances (respects RLS)
+      // For each legal type, check if acceptance exists, then insert if needed
       const legalTypes: LegalType[] = ["termos", "privacidade"];
 
       for (const tipo of legalTypes) {
-        const { error: insertError } = await supabase
+        // Check if this version acceptance already exists
+        const { data: existing, error: checkError } = await supabase
           .from("aceites_legais")
-          .upsert(
-            {
+          .select("id")
+          .eq("user_id", userId)
+          .eq("tipo", tipo)
+          .eq("versao", LEGAL_VERSIONS[tipo])
+          .single();
+
+        if (checkError && checkError.code !== "PGRST116") {
+          // PGRST116 = no rows found, which is expected
+          console.error(`Erro ao verificar aceite de ${tipo}:`, checkError);
+          throw checkError;
+        }
+
+        // If record doesn't exist, insert it
+        if (!existing) {
+          const { error: insertError } = await supabase
+            .from("aceites_legais")
+            .insert({
               user_id: userId,
               tipo,
               versao: LEGAL_VERSIONS[tipo],
               aceito_em: now,
-            },
-            {
-              onConflict: "user_id,tipo,versao",
-            }
-          );
+            });
 
-        if (insertError) {
-          console.error(`Erro ao registrar aceite de ${tipo}:`, insertError);
-          throw insertError;
+          // Handle race condition: if unique constraint violated, that's OK
+          if (
+            insertError &&
+            !insertError.message.includes("duplicate") &&
+            !insertError.message.includes("violates")
+          ) {
+            console.error(`Erro ao registrar aceite de ${tipo}:`, insertError);
+            throw insertError;
+          }
         }
+      }
+
+      // Verify that acceptances are now recorded
+      const { data: verification, error: verifyError } = await supabase
+        .from("aceites_legais")
+        .select("tipo, versao")
+        .eq("user_id", userId)
+        .in("versao", [LEGAL_VERSIONS.termos, LEGAL_VERSIONS.privacidade]);
+
+      if (verifyError) {
+        console.error("Erro ao verificar aceites registrados:", verifyError);
+        throw verifyError;
+      }
+
+      const hasTermos = verification?.some(
+        (a) => a.tipo === "termos" && a.versao === LEGAL_VERSIONS.termos
+      );
+      const hasPrivacidade = verification?.some(
+        (a) => a.tipo === "privacidade" && a.versao === LEGAL_VERSIONS.privacidade
+      );
+
+      if (!hasTermos || !hasPrivacidade) {
+        throw new Error("Aceites não foram registrados corretamente");
       }
 
       onAccept?.();
     } catch (err) {
       const errorMessage =
-        err instanceof Error ? err.message : "Erro ao registrar aceites";
+        err instanceof Error
+          ? "Não foi possível registrar seu aceite. Tente novamente."
+          : "Não foi possível registrar seu aceite. Tente novamente.";
       setError(errorMessage);
       console.error("Error in LegalUpdateModal:", err);
     } finally {
@@ -90,21 +141,30 @@ export function LegalUpdateModal({
         </p>
 
         <div className="space-y-3 mb-6">
-          <Link
-            href="/termos"
-            target="_blank"
-            className="inline-block text-base font-semibold text-blue-600 hover:text-blue-700 underline"
-          >
-            Termos de Uso
-          </Link>
-          <div className="text-sm text-slate-500">-</div>
-          <Link
-            href="/privacidade"
-            target="_blank"
-            className="inline-block text-base font-semibold text-blue-600 hover:text-blue-700 underline"
-          >
-            Política de Privacidade
-          </Link>
+          <div>
+            <Link
+              href="/termos"
+              target="_blank"
+              className="inline-block text-base font-semibold text-blue-600 hover:text-blue-700 underline"
+            >
+              Termos de Uso
+            </Link>
+            <div className="text-sm text-slate-600 mt-1">
+              Versão {formatVersionDate(LEGAL_VERSIONS.termos)}
+            </div>
+          </div>
+          <div>
+            <Link
+              href="/privacidade"
+              target="_blank"
+              className="inline-block text-base font-semibold text-blue-600 hover:text-blue-700 underline"
+            >
+              Política de Privacidade
+            </Link>
+            <div className="text-sm text-slate-600 mt-1">
+              Versão {formatVersionDate(LEGAL_VERSIONS.privacidade)}
+            </div>
+          </div>
         </div>
 
         <div className="mb-6">

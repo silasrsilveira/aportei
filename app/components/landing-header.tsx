@@ -7,7 +7,7 @@ import { getSupabaseClient } from "@/lib/supabase/client";
 const publicNavigation = [
   { label: "Recursos", href: "#recursos" },
   { label: "Como funciona", href: "#como-funciona" },
-  { label: "Planos", href: "#planos" },
+  { label: "Planos", href: "/planos" },
 ];
 
 export function LandingHeader() {

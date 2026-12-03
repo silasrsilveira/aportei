@@ -80,6 +80,7 @@ export async function checkLegalAcceptances(
 /**
  * Sincroniza os aceites legais após o primeiro login.
  * Se o user_metadata indica aceite mas os registros não existem no banco, cria os registros.
+ * Não usa upsert - apenas INSERT para novos registros.
  */
 export async function syncLegalAcceptancesAfterLogin(
   supabase: SupabaseClient,
@@ -115,17 +116,13 @@ export async function syncLegalAcceptancesAfterLogin(
 
     // For each legal type, if the signup version matches current and no acceptance record exists, create it
     const legalTypes: LegalType[] = ["termos", "privacidade"];
-    const now = new Date().toISOString();
 
     for (const tipo of legalTypes) {
       const signupVersion =
         tipo === "termos" ? signupTermosVersion : signupPrivacidadeVersion;
 
-      // Only sync if signup version matches current version
-      if (
-        signupVersion === LEGAL_VERSIONS[tipo] &&
-        !acceptances[tipo]
-      ) {
+      // Only sync if signup version matches current version AND no record exists
+      if (signupVersion === LEGAL_VERSIONS[tipo] && !acceptances[tipo]) {
         const { error: insertError } = await supabase
           .from("aceites_legais")
           .insert({
@@ -136,8 +133,12 @@ export async function syncLegalAcceptancesAfterLogin(
           });
 
         if (insertError) {
-          // Might be a duplicate key error, which is OK
-          if (!insertError.message.includes("duplicate") && !insertError.message.includes("violates")) {
+          // Handle race condition: if unique constraint violated, that's OK
+          // Another process may have inserted the same record
+          if (
+            !insertError.message.includes("duplicate") &&
+            !insertError.message.includes("violates")
+          ) {
             console.error(
               `Error syncing ${tipo} acceptance:`,
               insertError

@@ -38,6 +38,11 @@ import {
 import { getSupabaseClient } from "@/lib/supabase/client";
 import { LegalUpdateModal } from "./legal-update-modal";
 import { checkLegalAcceptances, syncLegalAcceptancesAfterLogin } from "@/lib/legal/acceptance";
+import { PlanBadge } from "./plan-badge";
+import { usePlan, type UserPlan } from "@/app/providers/plan-provider";
+import { validateAssetAddition } from "@/lib/plan-validation";
+import { hasFeature, type PlanType } from "@/lib/plans";
+import { UpgradePrompt } from "./upgrade-prompt";
 
 type IconName =
   | "overview"
@@ -753,7 +758,7 @@ function Sidebar({
             <div className="avatar">{userInitials}</div>
             <div className="profile-copy">
               <strong>{userName || "Minha conta"}</strong>
-              <span>Investidor</span>
+              <PlanBadge />
             </div>
           </div>
         </div>
@@ -2101,11 +2106,13 @@ function AssetGoalsSection({
   currentMarketValue,
   userId,
   walletId,
+  userPlan,
 }: {
   assets: DisplayAsset[];
   currentMarketValue: number;
   userId: string;
   walletId: string;
+  userPlan?: UserPlan | null;
 }) {
   const [classGoals, setClassGoals] = useState<
     Partial<Record<AllocationClass, number>>
@@ -2331,36 +2338,47 @@ function AssetGoalsSection({
           <p>Defina quanto cada ativo deve representar na sua estratégia.</p>
         </div>
       </div>
-      <p className="wallet-asset-goals-notice" role="note">
-        As metas são definidas por você e servem apenas para acompanhamento e simulações.
-      </p>
-      {loadStatus === "loading" && (
-        <p className="wallet-asset-goals-feedback" role="status">
-          Carregando metas...
-        </p>
+      
+      {userPlan && userPlan !== null && !hasFeature(userPlan.plan, "metas_por_ativo") && (
+        <UpgradePrompt
+          feature="Metas por ativo"
+          description="Com o Plus, você pode definir metas individuais para cada ativo e detalhamento de planejamentos."
+          plan="plus"
+        />
       )}
-      {loadError && (
-        <p className="wallet-asset-goals-error" role="alert">{loadError}</p>
-      )}
-      {loadStatus === "ready" && !classGoalsExist && (
-        <div className="wallet-asset-goals-empty">
-          <p>Defina primeiro suas metas por classe.</p>
-          <Link className="secondary-button" href="/planejar-aporte">
-            Definir minha estratégia
-          </Link>
-        </div>
-      )}
-      {loadStatus === "ready" && classGoalsExist && (
+      
+      {(!userPlan || userPlan === null || hasFeature(userPlan.plan, "metas_por_ativo")) && (
         <>
-          {currentAssets.length === 0 ? (
-            <p className="wallet-asset-goals-feedback">
-              Não há ativos em carteira para configurar metas.
+          <p className="wallet-asset-goals-notice" role="note">
+            As metas são definidas por você e servem apenas para acompanhamento e simulações.
+          </p>
+          {loadStatus === "loading" && (
+            <p className="wallet-asset-goals-feedback" role="status">
+              Carregando metas...
             </p>
-          ) : (
+          )}
+          {loadError && (
+            <p className="wallet-asset-goals-error" role="alert">{loadError}</p>
+          )}
+          {loadStatus === "ready" && !classGoalsExist && (
+            <div className="wallet-asset-goals-empty">
+              <p>Defina primeiro suas metas por classe.</p>
+              <Link className="secondary-button" href="/planejar-aporte">
+                Definir minha estratégia
+              </Link>
+            </div>
+          )}
+          {loadStatus === "ready" && classGoalsExist && (
             <>
-              <div className="wallet-asset-goals-table-wrap">
-                <table className="wallet-asset-goals-table">
-                  <thead>
+              {currentAssets.length === 0 ? (
+                <p className="wallet-asset-goals-feedback">
+                  Não há ativos em carteira para configurar metas.
+                </p>
+              ) : (
+                <>
+                  <div className="wallet-asset-goals-table-wrap">
+                    <table className="wallet-asset-goals-table">
+                      <thead>
                     <tr>
                       <th>Ativo</th>
                       <th>Classe</th>
@@ -2556,6 +2574,8 @@ function AssetGoalsSection({
               >
                 {isSaving ? "Salvando metas..." : "Salvar metas"}
               </button>
+                </>
+              )}
             </>
           )}
         </>
@@ -2579,6 +2599,7 @@ function WalletPageContent({
   onRegister,
   onShowMovements,
   onSelectAsset,
+  userPlan,
 }: {
   assets: DisplayAsset[];
   movements: InvestmentMovement[];
@@ -2594,6 +2615,7 @@ function WalletPageContent({
   onRegister: () => void;
   onShowMovements: () => void;
   onSelectAsset: (ticker: string) => void;
+  userPlan?: UserPlan | null;
 }) {
   const isEmpty = movements.length === 0;
   const positions = assets.map((asset) => {
@@ -2892,6 +2914,7 @@ function WalletPageContent({
             currentMarketValue={currentMarketValue}
             userId={userId}
             walletId={walletId}
+            userPlan={userPlan}
           />
 
           <div className="wallet-insights-grid">
@@ -4655,6 +4678,7 @@ export function Dashboard({
   view?: "overview" | "portfolio" | "planner";
 }) {
   const router = useRouter();
+  const { userPlan } = usePlan();
   const [authStatus, setAuthStatus] = useState<
     | { status: "loading" }
     | { status: "authenticated"; user: User }
@@ -4677,6 +4701,7 @@ export function Dashboard({
   const [selectedAssetTicker, setSelectedAssetTicker] = useState<string | null>(null);
   const [isLegalModalOpen, setIsLegalModalOpen] = useState(false);
   const [legalSyncCompleted, setLegalSyncCompleted] = useState(false);
+  const [checkoutNotice, setCheckoutNotice] = useState<"success" | "canceled" | null>(null);
   const marketQuoteResultsRef = useRef(new Map<string, MarketQuoteResult>());
   const marketQuoteRequestsRef = useRef(new Map<string, Promise<MarketQuoteResult>>());
 
@@ -4686,6 +4711,22 @@ export function Dashboard({
     if (registerParamHandled.current || portfolioStatus !== "ready") return;
     registerParamHandled.current = true;
     const params = new URLSearchParams(window.location.search);
+    
+    // Handle checkout success/canceled
+    const checkoutStatus = params.get("checkout");
+    if (checkoutStatus === "success") {
+      setCheckoutNotice("success");
+      const timer = window.setTimeout(() => setCheckoutNotice(null), 5000);
+      router.replace(window.location.pathname);
+      return () => window.clearTimeout(timer);
+    } else if (checkoutStatus === "canceled") {
+      setCheckoutNotice("canceled");
+      const timer = window.setTimeout(() => setCheckoutNotice(null), 5000);
+      router.replace(window.location.pathname);
+      return () => window.clearTimeout(timer);
+    }
+    
+    // Handle register investment modal
     if (params.get("registrar") !== "1") return;
     setIsModalOpen(true);
     router.replace(window.location.pathname);
@@ -4965,6 +5006,22 @@ export function Dashboard({
       return "Sua sessão expirou. Entre novamente para registrar a operação.";
     }
     if (!walletId) return "Não foi possível identificar sua carteira. Atualize a página e tente novamente.";
+
+    // Validate plan restrictions for asset purchases
+    if (investment.type === "compra" && userPlan) {
+      const currentMovements = await fetchMovements(authStatus.user.id, walletId);
+      const validation = await validateAssetAddition(
+        userPlan.plan,
+        getSupabaseClient(),
+        authStatus.user.id,
+        walletId,
+        investment.ticker,
+        currentMovements,
+      );
+      if (!validation.allowed) {
+        return validation.message || "Não foi possível registrar este investimento com seu plano atual.";
+      }
+    }
 
     try {
       const currentMovements = await fetchMovements(authStatus.user.id, walletId);
@@ -5372,6 +5429,7 @@ export function Dashboard({
               onRegister={() => setIsModalOpen(true)}
               onShowMovements={() => setIsHistoryOpen(true)}
               onSelectAsset={setSelectedAssetTicker}
+              userPlan={userPlan}
             />
           ) : (
             walletId ? (
@@ -5417,6 +5475,36 @@ export function Dashboard({
         />
       )}
       {toast && <SuccessToast investment={toast} onClose={() => setToast(null)} />}
+      {checkoutNotice && (
+        <div
+          className="success-toast"
+          role="status"
+          aria-live="polite"
+        >
+          <span className="toast-check"><Icon name="check" size={17} /></span>
+          <span className="toast-copy">
+            {checkoutNotice === "success" ? (
+              <>
+                <strong>Pagamento processado com sucesso!</strong>
+                <small>Seu plano foi atualizado.</small>
+              </>
+            ) : (
+              <>
+                <strong>Checkout cancelado.</strong>
+                <small>Você pode tentar novamente a qualquer momento.</small>
+              </>
+            )}
+          </span>
+          <button
+            type="button"
+            className="toast-close"
+            aria-label="Fechar notificação"
+            onClick={() => setCheckoutNotice(null)}
+          >
+            <Icon name="close" size={16} />
+          </button>
+        </div>
+      )}
       <LegalUpdateModal
         isOpen={isLegalModalOpen}
         onClose={() => setIsLegalModalOpen(false)}
