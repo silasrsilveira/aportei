@@ -2233,3 +2233,244 @@ tbody tr:last-child td {
     padding-left: 9px;
   }
 }
+
+.auth-page {
+  display: grid;
+  min-height: 100vh;
+  place-items: center;
+  background:
+    radial-gradient(ellipse at 50% 0%, #eaf5ef 0, transparent 48%),
+    var(--canvas);
+  padding: 28px 18px;
+}
+
+.auth-card {
+  width: min(100%, 440px);
+  border: 1px solid #e8eeea;
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: 0 18px 55px rgb(24 37 31 / 7%);
+  padding: 38px 40px;
+}
+
+.auth-brand {
+  display: flex;
+  width: fit-content;
+  align-items: center;
+  gap: 10px;
+  margin: 0 auto 34px;
+}
+
+.auth-heading {
+  margin-bottom: 27px;
+  text-align: center;
+}
+
+.auth-heading h1,
+.auth-card > h1 {
+  margin: 0;
+  color: var(--ink-900);
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -.7px;
+}
+
+.auth-heading p {
+  margin: 9px 0 0;
+  color: var(--ink-500);
+  font-size: 13px;
+}
+
+.auth-form {
+  display: grid;
+  gap: 17px;
+}
+
+.auth-field {
+  display: grid;
+  gap: 8px;
+  color: var(--ink-700);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.auth-field input {
+  width: 100%;
+  height: 45px;
+  border: 1px solid #dfe7e2;
+  border-radius: 8px;
+  outline: 0;
+  background: #fff;
+  color: var(--ink-900);
+  font-size: 13px;
+  font-weight: 400;
+  padding: 0 12px;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.auth-field input:focus {
+  border-color: var(--green-600);
+  box-shadow: 0 0 0 3px rgb(33 132 95 / 12%);
+}
+
+.auth-password-wrap {
+  position: relative;
+}
+
+.auth-password-wrap input {
+  padding-right: 77px;
+}
+
+.auth-password-toggle {
+  position: absolute;
+  top: 50%;
+  right: 12px;
+  border: 0;
+  background: transparent;
+  color: var(--green-700);
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 650;
+  transform: translateY(-50%);
+}
+
+.auth-submit {
+  display: inline-flex;
+  min-height: 46px;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 8px;
+  background: var(--green-700);
+  color: white;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 650;
+  margin-top: 5px;
+  transition: background-color 150ms ease, opacity 150ms ease;
+}
+
+.auth-submit:hover:not(:disabled) {
+  background: #125a40;
+}
+
+.auth-submit:disabled {
+  cursor: wait;
+  opacity: .7;
+}
+
+.auth-switch {
+  margin: 23px 0 0;
+  color: var(--ink-500);
+  font-size: 12px;
+  text-align: center;
+}
+
+.auth-switch a {
+  color: var(--green-700);
+  font-weight: 650;
+}
+
+.auth-switch a:hover {
+  text-decoration: underline;
+}
+
+.auth-message {
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  margin: 0 0 17px;
+  padding: 11px 12px;
+}
+
+.auth-error {
+  background: #fff2ef;
+  color: #a44937;
+}
+
+.auth-success {
+  background: #edf7f0;
+  color: #28714e;
+}
+
+.auth-checking {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 11px;
+  color: var(--ink-700);
+  font-size: 13px;
+}
+
+.auth-spinner {
+  width: 19px;
+  height: 19px;
+  border: 2px solid #dcebe1;
+  border-top-color: var(--green-600);
+  border-radius: 50%;
+  animation: auth-spin .8s linear infinite;
+}
+
+.dashboard-auth-loading {
+  min-height: 100vh;
+}
+
+.dashboard-auth-loading .auth-checking {
+  padding: 24px;
+}
+
+.auth-card .auth-submit {
+  width: 100%;
+  margin-top: 20px;
+}
+
+.auth-retry-link {
+  text-decoration: none;
+}
+
+.signout-button {
+  border: 1px solid #dfe7e2;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--green-700);
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 650;
+  padding: 8px 11px;
+}
+
+.signout-button:hover:not(:disabled) {
+  background: #edf6f0;
+}
+
+.signout-button:disabled {
+  cursor: wait;
+  opacity: .65;
+}
+
+.signout-error {
+  margin: 10px 42px 0;
+  color: #a44937;
+  font-size: 12px;
+  text-align: right;
+}
+
+@keyframes auth-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (max-width: 620px) {
+  .auth-card {
+    padding: 31px 23px;
+  }
+
+  .auth-heading h1,
+  .auth-card > h1 {
+    font-size: 21px;
+  }
+
+  .signout-error {
+    margin-right: 17px;
+    margin-left: 17px;
+  }
+}

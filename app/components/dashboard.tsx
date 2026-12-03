@@ -9,6 +9,9 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
+import { useRouter } from "next/navigation";
+import type { User } from "@supabase/supabase-js";
+import { getSupabaseClient } from "@/lib/supabase/client";
 
 type IconName =
   | "overview"
@@ -443,7 +446,13 @@ function Brand() {
   );
 }
 
-function Sidebar() {
+function Sidebar({
+  userName,
+  userInitials,
+}: {
+  userName: string;
+  userInitials: string;
+}) {
   return (
     <>
       <aside className="sidebar">
@@ -477,12 +486,11 @@ function Sidebar() {
             <Icon name="chevron" size={16} />
           </div>
           <div className="profile">
-            <div className="avatar">SS</div>
+            <div className="avatar">{userInitials}</div>
             <div className="profile-copy">
-              <strong>Silas Silva</strong>
+              <strong>{userName || "Minha conta"}</strong>
               <span>Investidor</span>
             </div>
-            <span className="profile-menu">···</span>
           </div>
         </div>
       </aside>
@@ -1142,6 +1150,15 @@ function SuccessToast({
 }
 
 export function Dashboard() {
+  const router = useRouter();
+  const [authStatus, setAuthStatus] = useState<
+    | { status: "loading" }
+    | { status: "authenticated"; user: User }
+    | { status: "unauthenticated" }
+    | { status: "error"; message: string }
+  >({ status: "loading" });
+  const [isSigningOut, setIsSigningOut] = useState(false);
+  const [signOutError, setSignOutError] = useState("");
   const localData = useSyncExternalStore(
     subscribeToLocalData,
     getLocalDataSnapshot,
@@ -1154,6 +1171,79 @@ export function Dashboard() {
 
   const closeModal = useCallback(() => setIsModalOpen(false), []);
   const closeHistory = useCallback(() => setIsHistoryOpen(false), []);
+
+  useEffect(() => {
+    let active = true;
+    let sessionResolved = false;
+    let unsubscribe = () => {};
+
+    void Promise.resolve()
+      .then(() => {
+        if (!active) return;
+        const supabase = getSupabaseClient();
+        const { data } = supabase.auth.onAuthStateChange((_event, session) => {
+          if (!active || !sessionResolved) return;
+          setAuthStatus(
+            session?.user
+              ? { status: "authenticated", user: session.user }
+              : { status: "unauthenticated" },
+          );
+        });
+        unsubscribe = () => data.subscription.unsubscribe();
+        return supabase.auth.getSession().then(({ data: sessionData, error }) => {
+          if (!active) return;
+          sessionResolved = true;
+          if (error) {
+            setAuthStatus({
+              status: "error",
+              message:
+                process.env.NODE_ENV !== "production"
+                  ? error.message
+                  : "Não foi possível verificar sua sessão. Tente novamente.",
+            });
+            return;
+          }
+          setAuthStatus(
+            sessionData.session
+              ? { status: "authenticated", user: sessionData.session.user }
+              : { status: "unauthenticated" },
+          );
+        });
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        sessionResolved = true;
+        setAuthStatus({
+          status: "error",
+          message:
+            process.env.NODE_ENV !== "production" && error instanceof Error
+              ? error.message
+              : "Não foi possível verificar sua sessão. Tente novamente.",
+        });
+      });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (authStatus.status === "unauthenticated") router.replace("/login");
+  }, [authStatus.status, router]);
+
+  async function signOut() {
+    setIsSigningOut(true);
+    setSignOutError("");
+    try {
+      const { error } = await getSupabaseClient().auth.signOut();
+      if (error) throw error;
+      router.replace("/login");
+    } catch {
+      setSignOutError("Não foi possível sair agora. Tente novamente.");
+      setIsSigningOut(false);
+    }
+  }
 
   useEffect(() => {
     if (!toast) return;
@@ -1262,10 +1352,40 @@ export function Dashboard() {
   }
 
   const visibleStorageError = storageSaveError ?? localData.storageError;
+  if (authStatus.status === "loading" || authStatus.status === "unauthenticated") {
+    return (
+      <main className="auth-page dashboard-auth-loading">
+        <div className="auth-checking" role="status">
+          <span className="auth-spinner" />
+          <span>Verificando sua sessão...</span>
+        </div>
+      </main>
+    );
+  }
+  if (authStatus.status === "error") {
+    return (
+      <main className="auth-page">
+        <section className="auth-card" role="alert">
+          <h1>Não foi possível verificar sua sessão</h1>
+          <p className="auth-message auth-error">{authStatus.message}</p>
+          <a className="auth-submit auth-retry-link" href="/login">Ir para o login</a>
+        </section>
+      </main>
+    );
+  }
+
+  const fullName =
+    typeof authStatus.user.user_metadata.name === "string"
+      ? authStatus.user.user_metadata.name.trim()
+      : "";
+  const firstName = fullName.split(/\s+/)[0] ?? "";
+  const userInitials = fullName
+    ? fullName.split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase()
+    : "AP";
 
   return (
     <div className="app-shell">
-      <Sidebar />
+      <Sidebar userName={fullName} userInitials={userInitials} />
       <main className="main-content" id="overview">
         <header className="topbar">
           <div className="breadcrumb"><span>Início</span><Icon name="chevron" size={14} /><strong>Visão geral</strong></div>
@@ -1275,18 +1395,28 @@ export function Dashboard() {
             </button>
             <div className="topbar-divider" />
             <div className="topbar-user">
-              <div className="avatar">SS</div>
-              <div><strong>Silas Silva</strong><span>Minha conta</span></div>
+              <div className="avatar">{userInitials}</div>
+              <div><strong>{fullName || "Minha conta"}</strong><span>Minha conta</span></div>
               <Icon name="chevron" size={15} />
             </div>
+            <button
+              className="signout-button"
+              disabled={isSigningOut}
+              onClick={signOut}
+              type="button"
+            >
+              {isSigningOut ? "Saindo..." : "Sair"}
+            </button>
           </div>
         </header>
+
+        {signOutError && <p className="signout-error" role="alert">{signOutError}</p>}
 
         <div className="dashboard-body">
           <section className="welcome-row">
             <div>
               <p className="welcome-date"><Icon name="calendar" size={15} /> QUARTA-FEIRA, 03 DE DEZEMBRO</p>
-              <h1>Olá, Silas <span>✦</span></h1>
+              <h1>{firstName ? `Olá, ${firstName}` : "Olá"} <span>✦</span></h1>
               <p className="welcome-subtitle">Aqui está o resumo da sua carteira</p>
             </div>
             <button
