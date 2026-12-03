@@ -1585,6 +1585,193 @@ tbody tr:last-child td {
   }
 }
 
+.planner-asset-distribution {
+  display: grid;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #e8eeea;
+}
+
+.planner-asset-disclosure {
+  justify-self: start;
+  min-height: 40px;
+  padding: 6px 0;
+  border: 0;
+  background: transparent;
+  color: #26734f;
+  cursor: pointer;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 650;
+  text-align: left;
+}
+
+.planner-asset-disclosure:focus-visible {
+  outline: 2px solid #3b9169;
+  outline-offset: 3px;
+}
+
+.planner-asset-details {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+}
+
+.planner-asset-disclaimer,
+.planner-asset-class-amount,
+.planner-asset-feedback,
+.planner-asset-above-goal,
+.planner-asset-no-goals > p {
+  margin: 0;
+  color: #53665c;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.planner-asset-class-amount strong {
+  color: #263b32;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+.planner-asset-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.planner-asset-card {
+  display: grid;
+  min-width: 0;
+  gap: 13px;
+  padding: 14px;
+  border: 1px solid #e5ece8;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.planner-asset-card > header > div {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+
+.planner-asset-card > header strong {
+  color: #263b32;
+  font-size: 16px;
+}
+
+.planner-asset-card > header span {
+  overflow: hidden;
+  color: #66776d;
+  font-size: 14px;
+  text-overflow: ellipsis;
+}
+
+.planner-asset-card dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0;
+}
+
+.planner-asset-card dl > div {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+
+.planner-asset-card dt {
+  color: #66776d;
+  font-size: 14px;
+}
+
+.planner-asset-card dd {
+  min-width: 0;
+  margin: 0;
+  color: #263b32;
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.planner-asset-amount .money-input {
+  height: 44px;
+  min-width: 0;
+}
+
+.planner-asset-amount .money-input > span {
+  font-size: 14px;
+}
+
+.planner-asset-amount .money-input input {
+  width: 100%;
+  min-width: 0;
+  height: 42px;
+  font-size: 16px;
+}
+
+.planner-asset-above-goal {
+  color: #66776d;
+}
+
+.planner-asset-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding: 13px;
+  border-radius: 10px;
+  background: #f5f8f6;
+}
+
+.planner-asset-summary > span {
+  display: grid;
+  gap: 5px;
+  color: #53665c;
+  font-size: 14px;
+}
+
+.planner-asset-summary strong {
+  color: #263b32;
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.planner-asset-no-goals {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  padding: 13px;
+  border-radius: 10px;
+  background: #f6f9f7;
+}
+
+.planner-asset-no-goals .secondary-button {
+  min-height: 42px;
+  font-size: 15px;
+}
+
+.planner-details-modal h4 {
+  margin: 12px 0 6px;
+  font-size: 15px;
+}
+
+@media (max-width: 640px) {
+  .planner-asset-cards,
+  .planner-asset-summary {
+    grid-template-columns: 1fr;
+  }
+
+  .planner-asset-card {
+    padding: 14px;
+  }
+
+  .planner-asset-no-goals .secondary-button {
+    width: 100%;
+  }
+}
+
 .planner-portfolio-summary {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

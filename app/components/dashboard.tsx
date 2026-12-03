@@ -16,6 +16,7 @@ import type { User } from "@supabase/supabase-js";
 import {
   allocationClassKeys,
   calcularDistribuicaoAporte,
+  calcularDistribuicaoPorAtivo,
   defaultAllocationGoals,
   getAllocationGoalTotal,
   type AllocationClass,
@@ -1927,11 +1928,16 @@ function parseAllocationInputs(
   };
 }
 
+type AllocationDistribution = {
+  classes: AllocationValues;
+  assets?: Partial<Record<AllocationClass, Record<string, number>>>;
+};
+
 type AllocationPlan = {
   id: string;
   amount: number;
   goals: AllocationValues;
-  distribution: AllocationValues;
+  distribution: AllocationDistribution;
   createdAt: string;
 };
 
@@ -1964,6 +1970,61 @@ function allocationValuesFromUnknown(value: unknown): AllocationValues | null {
   };
 }
 
+function allocationDistributionFromUnknown(
+  value: unknown,
+): AllocationDistribution | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  const nestedClasses = allocationValuesFromUnknown(record.classes);
+  if (nestedClasses) {
+    const rawAssets = record.assets;
+    if (
+      rawAssets !== undefined &&
+      (typeof rawAssets !== "object" ||
+        rawAssets === null ||
+        Array.isArray(rawAssets))
+    ) {
+      return null;
+    }
+
+    const assets: Partial<Record<AllocationClass, Record<string, number>>> = {};
+    for (const assetClass of allocationClassKeys) {
+      const classAssets = (rawAssets as Record<string, unknown> | undefined)?.[
+        assetClass
+      ];
+      if (classAssets === undefined) continue;
+      if (
+        typeof classAssets !== "object" ||
+        classAssets === null ||
+        Array.isArray(classAssets)
+      ) {
+        return null;
+      }
+      const normalizedAssets: Record<string, number> = {};
+      for (const [ticker, amount] of Object.entries(
+        classAssets as Record<string, unknown>,
+      )) {
+        if (
+          !ticker ||
+          typeof amount !== "number" ||
+          !Number.isFinite(amount) ||
+          amount < 0
+        ) {
+          return null;
+        }
+        normalizedAssets[ticker] = amount;
+      }
+      assets[assetClass] = normalizedAssets;
+    }
+    return { classes: nestedClasses, assets };
+  }
+
+  const legacyClasses = allocationValuesFromUnknown(record);
+  return legacyClasses ? { classes: legacyClasses } : null;
+}
+
 function mapDatabaseGoals(
   rows: { classe: string; percentual: number | string }[],
 ): AllocationValues | null {
@@ -1993,7 +2054,7 @@ function mapDatabasePlan(row: {
 }): AllocationPlan | null {
   const amount = Number(row.valor_aporte);
   const goals = allocationValuesFromUnknown(row.metas);
-  const distribution = allocationValuesFromUnknown(row.distribuicao);
+  const distribution = allocationDistributionFromUnknown(row.distribuicao);
   if (
     !row.id ||
     !Number.isFinite(amount) ||
@@ -2988,6 +3049,20 @@ function AllocationPlannerPage({
   const [distributionInputs, setDistributionInputs] = useState<
     Record<AllocationClass, string>
   >({ acao: "", fii: "", etf: "", renda_fixa: "" });
+  const [assetGoalsByTicker, setAssetGoalsByTicker] = useState<
+    Record<string, number>
+  >({});
+  const [assetGoalsStatus, setAssetGoalsStatus] = useState<
+    "loading" | "ready" | "error"
+  >("loading");
+  const [assetGoalsError, setAssetGoalsError] = useState("");
+  const [assetDistributionOverrides, setAssetDistributionOverrides] = useState<
+    Record<string, string>
+  >({});
+  const [expandedAssetClasses, setExpandedAssetClasses] = useState<
+    Partial<Record<AllocationClass, boolean>>
+  >({});
+  const [assetDistributionError, setAssetDistributionError] = useState("");
   const [simulation, setSimulation] = useState<AllocationValues | null>(null);
   const [plannerError, setPlannerError] = useState("");
   const [distributionError, setDistributionError] = useState("");
@@ -3070,6 +3145,67 @@ function AllocationPlannerPage({
         "Não foi possível carregar sua estratégia. Tente novamente.",
       );
     });
+    return () => {
+      active = false;
+    };
+  }, [userId, walletId]);
+
+  useEffect(() => {
+    let active = true;
+    void Promise.resolve()
+      .then(async () => {
+        if (!active) return;
+        setAssetGoalsByTicker({});
+        setAssetGoalsStatus("loading");
+        setAssetGoalsError("");
+        setAssetDistributionOverrides({});
+        setExpandedAssetClasses({});
+        const { data, error } = await getSupabaseClient()
+          .from("metas_ativos")
+          .select("ticker, percentual")
+          .eq("user_id", userId)
+          .eq("carteira_id", walletId);
+        if (!active) return;
+        if (error) {
+          setAssetGoalsStatus("error");
+          setAssetGoalsError(
+            "Não foi possível carregar as metas por ativo. A simulação por classe continua disponível.",
+          );
+          return;
+        }
+
+        const metas: Record<string, number> = {};
+        for (const row of (data ?? []) as {
+          ticker: string;
+          percentual: number | string;
+        }[]) {
+          const ticker = normalizeTicker(row.ticker);
+          const percentage = Number(row.percentual);
+          if (
+            !ticker ||
+            !Number.isFinite(percentage) ||
+            percentage < 0 ||
+            percentage > 100
+          ) {
+            setAssetGoalsStatus("error");
+            setAssetGoalsError(
+              "Não foi possível interpretar as metas por ativo. A simulação por classe continua disponível.",
+            );
+            return;
+          }
+          metas[ticker] = percentage;
+        }
+        setAssetGoalsByTicker(metas);
+        setAssetGoalsStatus("ready");
+      })
+      .catch(() => {
+        if (!active) return;
+        setAssetGoalsStatus("error");
+        setAssetGoalsError(
+          "Não foi possível carregar as metas por ativo. A simulação por classe continua disponível.",
+        );
+      });
+
     return () => {
       active = false;
     };
@@ -3184,6 +3320,147 @@ function AllocationPlannerPage({
     0,
   );
   const contributionCents = amountIsValid ? toCurrencyCents(amount) : 0;
+  const projectedTotalForAssets =
+    currentPortfolioValue + contributionCents / 100;
+  const assetClassCalculations = new Map<
+    AllocationClass,
+    {
+      entries: {
+        asset: DisplayAsset;
+        ticker: string;
+        goal: number;
+        currentValue: number | null;
+        targetValue: number;
+        allocation: number;
+        currentWeight: number | null;
+        projectedWeight: number | null;
+        aboveGoal: boolean;
+      }[];
+      amountCents: number;
+      distributedCents: number;
+      remainingCents: number;
+      hasInvalidValues: boolean;
+      goalError: boolean;
+    }
+  >();
+
+  for (const assetClass of allocationClassKeys) {
+    const classDefinition = plannerClasses.find(
+      (item) => item.key === assetClass,
+    );
+    const classAssets = assets.filter(
+      (asset) =>
+        classDefinition?.assetClass === asset.assetClass &&
+        asset.quantity > 0 &&
+        assetGoalsByTicker[normalizeTicker(asset.ticker)] !== undefined,
+    );
+    const classAssetGoals = Object.fromEntries(
+      classAssets.map((asset) => [
+        normalizeTicker(asset.ticker),
+        assetGoalsByTicker[normalizeTicker(asset.ticker)],
+      ]),
+    );
+    const classAssetValues = Object.fromEntries(
+      classAssets.map((asset) => {
+        const ticker = normalizeTicker(asset.ticker);
+        const marketValue =
+          asset.price !== null && Number.isFinite(asset.price)
+            ? asset.quantity * asset.price
+            : null;
+        return [ticker, marketValue];
+      }),
+    );
+    const amountValue = parsedDistribution[assetClass] ?? 0;
+    const amountCents = toCurrencyCents(amountValue);
+    let defaultAllocation: Record<string, number> = {};
+    let goalError = false;
+    if (
+      classAssets.length > 0 &&
+      assetGoalsStatus === "ready" &&
+      goals !== null
+    ) {
+      try {
+        defaultAllocation = calcularDistribuicaoPorAtivo(
+          amountValue,
+          classAssetValues,
+          projectedTotalForAssets,
+          classAssetGoals,
+          goals[assetClass],
+        ).distribution;
+      } catch {
+        goalError = true;
+      }
+    }
+
+    const entries = classAssets.map((asset) => {
+      const ticker = normalizeTicker(asset.ticker);
+      const goal = assetGoalsByTicker[ticker];
+      const currentValue = classAssetValues[ticker];
+      const rawOverride = assetDistributionOverrides[ticker];
+      const parsedOverride =
+        rawOverride === undefined ? null : parseBrlAmount(rawOverride);
+      const hasInvalidInput =
+        rawOverride !== undefined &&
+        rawOverride.trim() !== "" &&
+        parsedOverride === null;
+      const allocation =
+        rawOverride === undefined
+          ? defaultAllocation[ticker] ?? 0
+          : parsedOverride ?? 0;
+      const targetValue = toCurrencyCents(
+        (projectedTotalForAssets * goal) / 100,
+      ) / 100;
+      const currentWeight =
+        currentValue !== null && currentPortfolioValue > 0
+          ? (currentValue / currentPortfolioValue) * 100
+          : null;
+      const projectedWeight =
+        currentValue !== null && projectedTotalForAssets > 0
+          ? ((currentValue + allocation) / projectedTotalForAssets) * 100
+          : null;
+      return {
+        asset,
+        ticker,
+        goal,
+        currentValue,
+        targetValue,
+        allocation,
+        currentWeight,
+        projectedWeight,
+        hasInvalidInput,
+        aboveGoal:
+          currentValue !== null &&
+          toCurrencyCents(currentValue) > toCurrencyCents(targetValue),
+      };
+    });
+    const distributedCents = entries.reduce(
+      (total, entry) =>
+        total + (Number.isFinite(entry.allocation)
+          ? toCurrencyCents(entry.allocation)
+          : 0),
+      0,
+    );
+    const hasInvalidValues =
+      distributedCents > amountCents ||
+      entries.some(
+        (entry) =>
+          entry.hasInvalidInput ||
+          !Number.isFinite(entry.allocation) ||
+          entry.allocation < 0,
+      );
+    assetClassCalculations.set(assetClass, {
+      entries,
+      amountCents,
+      distributedCents,
+      remainingCents: Math.max(0, amountCents - distributedCents),
+      hasInvalidValues,
+      goalError,
+    });
+  }
+
+  const assetDistributionsAreValid = [...assetClassCalculations.values()].every(
+    (result) => !result.hasInvalidValues && !result.goalError,
+  );
   const remainingCents = Math.max(0, contributionCents - distributedCents);
   const distributionExceedsContribution =
     distributedCents > contributionCents;
@@ -3194,6 +3471,8 @@ function AllocationPlannerPage({
     distributionIsValid &&
     !distributionExceedsContribution &&
     remainingCents === 0 &&
+    assetDistributionsAreValid &&
+    assetGoalsStatus === "ready" &&
     amountIsValid;
   const projectedPortfolioValue =
     currentPortfolioValue + distributedCents / 100;
@@ -3201,7 +3480,10 @@ function AllocationPlannerPage({
   function invalidateSimulation() {
     setSimulation(null);
     setDistributionInputs({ acao: "", fii: "", etf: "", renda_fixa: "" });
+    setAssetDistributionOverrides({});
+    setExpandedAssetClasses({});
     setDistributionError("");
+    setAssetDistributionError("");
     setPlannerError("");
     setIsSaved(false);
     setPlanSaveError("");
@@ -3295,6 +3577,8 @@ function AllocationPlannerPage({
       setIsSaved(false);
       setSimulation(null);
       setDistributionInputs({ acao: "", fii: "", etf: "", renda_fixa: "" });
+      setAssetDistributionOverrides({});
+      setExpandedAssetClasses({});
     } catch {
       setGoalSaveError(
         "Não foi possível salvar sua estratégia. Tente novamente.",
@@ -3362,6 +3646,9 @@ function AllocationPlannerPage({
     try {
       const result = calcularDistribuicaoAporte(amount, currentValues, goals);
       setSimulation(result);
+      setAssetDistributionOverrides({});
+      setExpandedAssetClasses({});
+      setAssetDistributionError("");
       setDistributionInputs({
         acao: formatAmountInput(result.acao),
         fii: formatAmountInput(result.fii),
@@ -3399,18 +3686,84 @@ function AllocationPlannerPage({
     }
 
     setDistributionInputs((current) => ({ ...current, [assetClass]: value }));
+    setAssetDistributionOverrides((current) => {
+      const next = { ...current };
+      for (const asset of assets) {
+        if (plannerClassKeyByAssetClass[asset.assetClass] === assetClass) {
+          delete next[normalizeTicker(asset.ticker)];
+        }
+      }
+      return next;
+    });
     setDistributionError("");
+    setAssetDistributionError("");
+    setIsSaved(false);
+  }
+
+  function handleAssetDistributionChange(
+    assetClass: AllocationClass,
+    ticker: string,
+    value: string,
+  ) {
+    const parsedValue = parseBrlAmount(value);
+    if (value.trim() && parsedValue === null) {
+      setAssetDistributionError("Informe um valor válido para cada ativo.");
+      return;
+    }
+
+    const classCalculation = assetClassCalculations.get(assetClass);
+    const classAmountCents = classCalculation?.amountCents ?? 0;
+    const otherAssetsCents = (classCalculation?.entries ?? [])
+      .filter((entry) => entry.ticker !== ticker)
+      .reduce(
+        (total, entry) =>
+          total + toCurrencyCents(Number.isFinite(entry.allocation) ? entry.allocation : 0),
+        0,
+      );
+    if (
+      parsedValue !== null &&
+      otherAssetsCents + toCurrencyCents(parsedValue) > classAmountCents
+    ) {
+      setAssetDistributionError(
+        "A distribuição entre ativos não pode ultrapassar o valor destinado à classe.",
+      );
+      return;
+    }
+
+    setAssetDistributionOverrides((current) => ({
+      ...current,
+      [ticker]: value,
+    }));
+    setAssetDistributionError("");
+    setPlanSaveError("");
     setIsSaved(false);
   }
 
   async function handleSavePlanning() {
     if (!canSave || amount === null || goals === null) return;
 
-    const distribution: AllocationValues = {
+    const classDistribution: AllocationValues = {
       acao: toCurrencyCents(parsedDistribution.acao ?? 0) / 100,
       fii: toCurrencyCents(parsedDistribution.fii ?? 0) / 100,
       etf: toCurrencyCents(parsedDistribution.etf ?? 0) / 100,
       renda_fixa: toCurrencyCents(parsedDistribution.renda_fixa ?? 0) / 100,
+    };
+    const assetDistribution: Partial<
+      Record<AllocationClass, Record<string, number>>
+    > = {};
+    for (const assetClass of allocationClassKeys) {
+      const calculation = assetClassCalculations.get(assetClass);
+      if (!calculation || calculation.entries.length === 0) continue;
+      assetDistribution[assetClass] = Object.fromEntries(
+        calculation.entries.map((entry) => [
+          entry.ticker,
+          toCurrencyCents(entry.allocation) / 100,
+        ]),
+      );
+    }
+    const distribution: AllocationDistribution = {
+      classes: classDistribution,
+      assets: assetDistribution,
     };
     setIsSavingPlan(true);
     setPlanSaveError("");
@@ -3773,6 +4126,11 @@ function AllocationPlannerPage({
               <strong>{formatCurrency(currentPortfolioValue + contributionCents / 100)}</strong>
             </div>
           </div>
+          {assetGoalsStatus === "error" && (
+            <p className="planner-asset-feedback" role="alert">
+              {assetGoalsError}
+            </p>
+          )}
 
           <div className="planner-results-grid">
             {plannerClasses.map((item) => {
@@ -3795,6 +4153,9 @@ function AllocationPlannerPage({
               const classAlreadyAboveGoal =
                 toCurrencyCents(allocatedAmount) === 0 &&
                 currentValues[item.key] > targetClassBalance;
+              const assetCalculation = assetClassCalculations.get(item.key);
+              const classHasContribution =
+                toCurrencyCents(allocatedAmount) > 0;
               return (
                 <article className="planner-result-class" key={item.key}>
                   <header>
@@ -3865,6 +4226,198 @@ function AllocationPlannerPage({
                       ))}
                     </div>
                   </div>
+                  {classHasContribution && assetGoalsStatus === "loading" && (
+                    <p className="planner-asset-feedback" role="status">
+                      Carregando suas metas por ativo...
+                    </p>
+                  )}
+                  {classHasContribution &&
+                    assetGoalsStatus === "ready" &&
+                    (assetCalculation?.entries.length ? (
+                      <div className="planner-asset-distribution">
+                        <button
+                          className="planner-asset-disclosure"
+                          type="button"
+                          aria-expanded={Boolean(expandedAssetClasses[item.key])}
+                          onClick={() =>
+                            setExpandedAssetClasses((current) => ({
+                              ...current,
+                              [item.key]: !current[item.key],
+                            }))
+                          }
+                        >
+                          {expandedAssetClasses[item.key]
+                            ? "Ocultar distribuição por ativo"
+                            : "Ver distribuição por ativo"}
+                        </button>
+                        {expandedAssetClasses[item.key] && (
+                          <div className="planner-asset-details">
+                            <p className="planner-asset-disclaimer">
+                              Esta distribuição utiliza exclusivamente as metas definidas por você e não constitui recomendação de investimento.
+                            </p>
+                            <p className="planner-asset-class-amount">
+                              Valor destinado à classe:{" "}
+                              <strong>
+                                {formatCurrency(assetCalculation.amountCents / 100)}
+                              </strong>
+                            </p>
+                            <p className="planner-asset-class-amount">
+                              Parte não distribuída da meta da classe:{" "}
+                              <strong>
+                                {formatSharePercentage(
+                                  Math.max(
+                                    0,
+                                    goals[item.key] -
+                                      assetCalculation.entries.reduce(
+                                        (total, entry) => total + entry.goal,
+                                        0,
+                                      ),
+                                  ),
+                                )}
+                              </strong>
+                            </p>
+                            {assetCalculation.goalError && (
+                              <p className="planner-inline-error" role="alert">
+                                As metas cadastradas para esta classe excedem a meta de classe exibida. Ajuste as metas por ativo na carteira.
+                                {" "}<Link href="/carteira">Ver metas por ativo</Link>
+                              </p>
+                            )}
+                            <div className="planner-asset-cards">
+                              {assetCalculation.entries.map((entry) => (
+                                <article
+                                  className="planner-asset-card"
+                                  key={entry.ticker}
+                                >
+                                  <header>
+                                    <div>
+                                      <strong>{entry.ticker}</strong>
+                                      <span>{entry.asset.name || "Nome não disponível"}</span>
+                                    </div>
+                                  </header>
+                                  <dl>
+                                    <div>
+                                      <dt>Peso atual</dt>
+                                      <dd>{formatSharePercentage(entry.currentWeight)}</dd>
+                                    </div>
+                                    <div>
+                                      <dt>Sua meta</dt>
+                                      <dd>{formatSharePercentage(entry.goal)}</dd>
+                                    </div>
+                                    <div>
+                                      <dt>Valor atual</dt>
+                                      <dd>
+                                        {entry.currentValue === null
+                                          ? "—"
+                                          : formatCurrency(entry.currentValue)}
+                                      </dd>
+                                    </div>
+                                    <div>
+                                      <dt>Valor-alvo</dt>
+                                      <dd>{formatCurrency(entry.targetValue)}</dd>
+                                    </div>
+                                    <div>
+                                      <dt>Valor do aporte simulado</dt>
+                                      <dd className="planner-asset-amount">
+                                        <label className="money-input">
+                                          <span>R$</span>
+                                          <input
+                                            type="text"
+                                            inputMode="decimal"
+                                            value={
+                                              assetDistributionOverrides[entry.ticker] ??
+                                              formatAmountInput(entry.allocation)
+                                            }
+                                            aria-label={`Valor do aporte simulado para ${entry.ticker}`}
+                                            aria-invalid={
+                                              assetCalculation.hasInvalidValues ||
+                                              Boolean(assetDistributionError)
+                                            }
+                                            onBlur={() => {
+                                              const current =
+                                                assetDistributionOverrides[entry.ticker];
+                                              if (current === undefined) return;
+                                              const parsedValue = parseBrlAmount(current);
+                                              if (parsedValue !== null) {
+                                                setAssetDistributionOverrides((draft) => ({
+                                                  ...draft,
+                                                  [entry.ticker]:
+                                                    formatAmountInput(parsedValue),
+                                                }));
+                                              }
+                                            }}
+                                            onChange={(event) =>
+                                              handleBrlInputChange(
+                                                event,
+                                                (formattedValue) =>
+                                                  handleAssetDistributionChange(
+                                                    item.key,
+                                                    entry.ticker,
+                                                    formattedValue,
+                                                  ),
+                                              )
+                                            }
+                                          />
+                                        </label>
+                                      </dd>
+                                    </div>
+                                    <div>
+                                      <dt>Peso projetado</dt>
+                                      <dd>
+                                        {formatSharePercentage(entry.projectedWeight)}
+                                      </dd>
+                                    </div>
+                                  </dl>
+                                  {entry.aboveGoal && (
+                                    <p className="planner-asset-above-goal">
+                                      Este ativo já está acima da meta definida por você.
+                                    </p>
+                                  )}
+                                </article>
+                              ))}
+                            </div>
+                            <div className="planner-asset-summary" aria-live="polite">
+                              <span>
+                                Valor destinado à classe
+                                <strong>
+                                  {formatCurrency(assetCalculation.amountCents / 100)}
+                                </strong>
+                              </span>
+                              <span>
+                                Distribuído entre ativos
+                                <strong>
+                                  {formatCurrency(
+                                    assetCalculation.distributedCents / 100,
+                                  )}
+                                </strong>
+                              </span>
+                              <span>
+                                Valor ainda não distribuído nesta classe
+                                <strong>
+                                  {formatCurrency(
+                                    assetCalculation.remainingCents / 100,
+                                  )}
+                                </strong>
+                              </span>
+                            </div>
+                            {assetCalculation.remainingCents > 0 &&
+                              !assetCalculation.goalError && (
+                                <p className="planner-asset-feedback">
+                                  Parte deste aporte permanece sem distribuição entre ativos porque você ainda não definiu metas para toda a classe.
+                                </p>
+                              )}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="planner-asset-no-goals">
+                        <p>
+                          Você ainda não definiu como esta classe deve ser distribuída entre seus ativos.
+                        </p>
+                        <Link className="secondary-button" href="/carteira">
+                          Definir metas por ativo
+                        </Link>
+                      </div>
+                    ))}
                 </article>
               );
             })}
@@ -3886,6 +4439,11 @@ function AllocationPlannerPage({
           </div>
           {distributionError && (
             <p className="planner-inline-error" role="alert">{distributionError}</p>
+          )}
+          {assetDistributionError && (
+            <p className="planner-inline-error" role="alert">
+              {assetDistributionError}
+            </p>
           )}
           {remainingCents > 0 && distributionIsValid && (
             <p className="planner-adjustment-help">
@@ -3949,10 +4507,10 @@ function AllocationPlannerPage({
                   <span>Aporte planejado: {formatCurrency(plan.amount)}</span>
                   <p>
                     {plannerClasses
-                      .filter((item) => plan.distribution[item.key] > 0)
+                      .filter((item) => plan.distribution.classes[item.key] > 0)
                       .map(
                         (item) =>
-                          `${item.label}: ${formatCurrency(plan.distribution[item.key])}`,
+                          `${item.label}: ${formatCurrency(plan.distribution.classes[item.key])}`,
                       )
                       .join(" · ") || "Nenhuma classe recebeu valor."}
                   </p>
@@ -4048,10 +4606,37 @@ function AllocationPlannerPage({
             <ul>
               {plannerClasses.map((item) => (
                 <li key={item.key}>
-                  {item.label}: {formatCurrency(selectedPlan.distribution[item.key])}
+                  {item.label}: {formatCurrency(selectedPlan.distribution.classes[item.key])}
                 </li>
               ))}
             </ul>
+            {selectedPlan.distribution.assets &&
+              Object.values(selectedPlan.distribution.assets).some(
+                (classAssets) => classAssets && Object.keys(classAssets).length > 0,
+              ) && (
+                <>
+                  <h3>Distribuição por ativo salva</h3>
+                  {plannerClasses.map((item) => {
+                    const classAssets =
+                      selectedPlan.distribution.assets?.[item.key];
+                    if (!classAssets || Object.keys(classAssets).length === 0) {
+                      return null;
+                    }
+                    return (
+                      <div key={item.key}>
+                        <h4>{item.label}</h4>
+                        <ul>
+                          {Object.entries(classAssets).map(([ticker, value]) => (
+                            <li key={ticker}>
+                              {ticker}: {formatCurrency(value)}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    );
+                  })}
+                </>
+              )}
             <p className="planner-no-portfolio-change">
               Este registro não cria movimentações nem altera sua carteira.
             </p>

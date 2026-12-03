@@ -7,6 +7,10 @@ export const allocationClassKeys = [
 
 export type AllocationClass = (typeof allocationClassKeys)[number];
 export type AllocationValues = Record<AllocationClass, number>;
+export type AssetAllocationResult = {
+  distribution: Record<string, number>;
+  undistributed: number;
+};
 
 export const defaultAllocationGoals: AllocationValues = {
   acao: 40,
@@ -203,6 +207,144 @@ export function calcularDistribuicaoAporte(
       allocationCents[assetClass] / 100,
     ]),
   ) as AllocationValues;
+}
+
+export function calcularDistribuicaoPorAtivo(
+  classAmount: number,
+  currentValues: Record<string, number | null>,
+  projectedPortfolioValue: number,
+  assetGoals: Record<string, number>,
+  classGoal: number,
+): AssetAllocationResult {
+  if (
+    !Number.isFinite(classAmount) ||
+    classAmount < 0 ||
+    !Number.isFinite(projectedPortfolioValue) ||
+    projectedPortfolioValue < 0 ||
+    !Number.isFinite(classGoal) ||
+    classGoal < 0 ||
+    classGoal > 100
+  ) {
+    throw new RangeError("Os valores da distribuição por ativo são inválidos.");
+  }
+
+  const tickers = Object.keys(assetGoals);
+  if (
+    tickers.some((ticker) => {
+      const goal = assetGoals[ticker];
+      const currentValue = currentValues[ticker];
+      return (
+        !ticker ||
+        !Number.isFinite(goal) ||
+        goal < 0 ||
+        goal > 100 ||
+        (currentValue !== null &&
+          currentValue !== undefined &&
+          (!Number.isFinite(currentValue) || currentValue < 0))
+      );
+    })
+  ) {
+    throw new RangeError("As metas ou os valores dos ativos são inválidos.");
+  }
+
+  const totalAssetGoal = tickers.reduce(
+    (total, ticker) => total + assetGoals[ticker],
+    0,
+  );
+  if (totalAssetGoal > classGoal + 0.000001) {
+    throw new RangeError("As metas dos ativos excedem a meta da classe.");
+  }
+
+  const classAmountCents = toCents(classAmount);
+  const projectedPortfolioCents = toCents(projectedPortfolioValue);
+  if (
+    !Number.isSafeInteger(classAmountCents) ||
+    !Number.isSafeInteger(projectedPortfolioCents)
+  ) {
+    throw new RangeError("Os valores da distribuição excedem o limite de cálculo.");
+  }
+
+  const deficits = tickers.map((ticker) => {
+    const currentValue = currentValues[ticker];
+    if (currentValue === null || currentValue === undefined) {
+      return { ticker, cents: 0 };
+    }
+    const currentCents = toCents(currentValue);
+    const targetCents = Math.round(
+      projectedPortfolioCents * (assetGoals[ticker] / 100),
+    );
+    if (
+      !Number.isSafeInteger(currentCents) ||
+      !Number.isSafeInteger(targetCents)
+    ) {
+      throw new RangeError("Os valores do ativo excedem o limite de cálculo.");
+    }
+    return {
+      ticker,
+      cents: Math.max(0, targetCents - currentCents),
+    };
+  });
+  const totalDeficitCents = deficits.reduce(
+    (total, deficit) => total + deficit.cents,
+    0,
+  );
+  if (!Number.isSafeInteger(totalDeficitCents)) {
+    throw new RangeError("Os déficits dos ativos excedem o limite de cálculo.");
+  }
+
+  const distributionCents: Record<string, number> = Object.fromEntries(
+    tickers.map((ticker) => [ticker, 0]),
+  );
+  const allocatedCents = Math.min(classAmountCents, totalDeficitCents);
+  if (allocatedCents > 0 && totalDeficitCents > 0) {
+    let assignedCents = 0;
+    const shares = deficits
+      .filter((deficit) => deficit.cents > 0)
+      .map((deficit) => {
+        const exactShare =
+          allocatedCents * (deficit.cents / totalDeficitCents);
+        const floorShare = Math.floor(exactShare);
+        distributionCents[deficit.ticker] = floorShare;
+        assignedCents += floorShare;
+        return {
+          ticker: deficit.ticker,
+          fraction: exactShare - floorShare,
+          capacity: deficit.cents - floorShare,
+        };
+      })
+      .sort((left, right) => right.fraction - left.fraction);
+
+    let remainingCents = allocatedCents - assignedCents;
+    for (const share of shares) {
+      if (remainingCents === 0) break;
+      if (share.capacity <= 0) continue;
+      distributionCents[share.ticker] += 1;
+      remainingCents -= 1;
+    }
+    if (remainingCents !== 0) {
+      throw new Error("Não foi possível ajustar o arredondamento por ativo.");
+    }
+  }
+
+  const distributedCents = Object.values(distributionCents).reduce(
+    (total, cents) => total + cents,
+    0,
+  );
+  if (
+    Object.values(distributionCents).some(
+      (cents) => !Number.isSafeInteger(cents) || cents < 0,
+    ) ||
+    distributedCents > classAmountCents
+  ) {
+    throw new Error("A distribuição por ativo não é válida.");
+  }
+
+  return {
+    distribution: Object.fromEntries(
+      tickers.map((ticker) => [ticker, distributionCents[ticker] / 100]),
+    ),
+    undistributed: (classAmountCents - distributedCents) / 100,
+  };
 }
 
 export const calculateDistribution = calcularDistribuicaoAporte;
