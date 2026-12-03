@@ -9,9 +9,12 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import type { User } from "@supabase/supabase-js";
 import {
+  isExactTickerNotFoundError,
+  matchesMarketTicker,
   normalizeMarketNumber,
   parseMarketFundamentals,
   type MarketFundamentals,
@@ -130,8 +133,8 @@ function Icon({
 }
 
 const navigation: { label: string; icon: IconName; href: string }[] = [
-  { label: "Visão Geral", icon: "overview", href: "#overview" },
-  { label: "Minha Carteira", icon: "wallet", href: "#portfolio" },
+  { label: "Visão Geral", icon: "overview", href: "/" },
+  { label: "Minha Carteira", icon: "wallet", href: "/carteira" },
   { label: "Ativos", icon: "assets", href: "#assets" },
   { label: "Proventos", icon: "income", href: "#income" },
   { label: "Planejar Aporte", icon: "plan", href: "#planning" },
@@ -196,6 +199,42 @@ function formatPercentage(value: number | null) {
   return `${value > 0 ? "+" : ""}${formatted}%`;
 }
 
+function formatSharePercentage(value: number | null) {
+  if (value === null || !Number.isFinite(value)) return "—";
+  return `${new Intl.NumberFormat("pt-BR", {
+    maximumFractionDigits: 2,
+  }).format(value)}%`;
+}
+
+function calculateAssetValuation(asset: DisplayAsset, portfolioValue = 0) {
+  const costValue = Number.isFinite(asset.quantity * asset.average)
+    ? asset.quantity * asset.average
+    : null;
+  const marketValue =
+    asset.price !== null &&
+    Number.isFinite(asset.price) &&
+    Number.isFinite(asset.quantity * asset.price)
+      ? asset.quantity * asset.price
+      : null;
+  const performance =
+    asset.price !== null &&
+    Number.isFinite(asset.price) &&
+    Number.isFinite(asset.average) &&
+    asset.average > 0
+      ? ((asset.price - asset.average) / asset.average) * 100
+      : null;
+  const unrealizedResult =
+    marketValue !== null && costValue !== null
+      ? marketValue - costValue
+      : null;
+  const weight =
+    marketValue !== null && portfolioValue > 0
+      ? (marketValue / portfolioValue) * 100
+      : null;
+
+  return { costValue, marketValue, performance, unrealizedResult, weight };
+}
+
 function formatReferenceDate(value: string | null) {
   if (!value) return null;
   const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
@@ -250,26 +289,53 @@ async function fetchMarketQuote(ticker: string): Promise<MarketQuoteResult> {
     );
 
     if (response.status === 404) {
-      return { status: "error", message: "Ativo não encontrado" };
+      let payload: unknown = null;
+      try {
+        payload = await response.json();
+      } catch {
+        payload = null;
+      }
+      if (isExactTickerNotFoundError(payload)) {
+        return {
+          status: "error",
+          reason: "ticker-mismatch",
+          message: "Ticker não encontrado exatamente. Confira o código informado.",
+        };
+      }
+      return {
+        status: "error",
+        reason: "not-found",
+        message: "Ativo não encontrado",
+      };
     }
     if (response.status === 429) {
       return {
         status: "error",
+        reason: "rate-limit",
         message: "Limite diário de consultas atingido",
       };
     }
     if (!response.ok) {
       return {
         status: "error",
+        reason: "unavailable",
         message: "Cotação temporariamente indisponível",
       };
     }
 
     const payload: unknown = await response.json();
+    if (!matchesMarketTicker(payload, ticker)) {
+      return {
+        status: "error",
+        reason: "ticker-mismatch",
+        message: "Ticker não encontrado exatamente. Confira o código informado.",
+      };
+    }
     const data = parseMarketFundamentals(payload);
     if (!data) {
       return {
         status: "error",
+        reason: "unavailable",
         message: "Cotação temporariamente indisponível",
       };
     }
@@ -277,9 +343,18 @@ async function fetchMarketQuote(ticker: string): Promise<MarketQuoteResult> {
   } catch {
     return {
       status: "error",
+      reason: "unavailable",
       message: "Cotação temporariamente indisponível",
     };
   }
+}
+
+function normalizeTicker(value: string) {
+  return value.trim().toUpperCase();
+}
+
+function isValidTicker(value: string) {
+  return /^[A-Z0-9]{1,12}$/.test(value);
 }
 
 function parseNumericInput(value: string) {
@@ -298,6 +373,18 @@ function getToday() {
   const month = String(today.getMonth() + 1).padStart(2, "0");
   const day = String(today.getDate()).padStart(2, "0");
   return `${year}-${month}-${day}`;
+}
+
+function isValidOperationDate(value: string) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+  const [, year, month, day] = match;
+  const date = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
+  return (
+    date.getUTCFullYear() === Number(year) &&
+    date.getUTCMonth() === Number(month) - 1 &&
+    date.getUTCDate() === Number(day)
+  );
 }
 
 function isAssetClass(value: unknown): value is AssetClass {
@@ -399,7 +486,7 @@ function applyInvestmentToPortfolio(
     if (!existingAsset || investment.quantity > availableQuantity + Number.EPSILON) {
       return {
         portfolio,
-        error: `Quantidade indisponível. Você possui apenas ${formatQuantity(availableQuantity)} unidades deste ativo.`,
+        error: `Você possui apenas ${formatQuantity(availableQuantity)} unidades deste ativo.`,
       };
     }
 
@@ -476,23 +563,25 @@ const allocation = [
 
 function Brand() {
   return (
-    <a className="brand" href="#overview" aria-label="APORTEI, início">
+    <Link className="brand" href="/" aria-label="APORTEI, início">
       <span className="brand-mark" aria-hidden="true">
         <span />
         <span />
         <span />
       </span>
       <span className="brand-name">aportei<span>.</span></span>
-    </a>
+    </Link>
   );
 }
 
 function Sidebar({
   userName,
   userInitials,
+  activeHref,
 }: {
   userName: string;
   userInitials: string;
+  activeHref: string;
 }) {
   return (
     <>
@@ -500,17 +589,17 @@ function Sidebar({
         <Brand />
         <div className="nav-caption">MENU PRINCIPAL</div>
         <nav className="navigation" aria-label="Menu principal">
-          {navigation.map((item, index) => (
-            <a
-              className={`nav-link${index === 0 ? " active" : ""}`}
+          {navigation.map((item) => (
+            <Link
+              className={`nav-link${item.href === activeHref ? " active" : ""}`}
               href={item.href}
               key={item.label}
-              aria-current={index === 0 ? "page" : undefined}
+              aria-current={item.href === activeHref ? "page" : undefined}
             >
               <Icon name={item.icon} size={19} />
               <span>{item.label}</span>
               {item.label === "Planejar Aporte" && <span className="nav-new">NOVO</span>}
-            </a>
+            </Link>
           ))}
         </nav>
         <div className="sidebar-bottom">
@@ -538,17 +627,17 @@ function Sidebar({
       <div className="mobile-navigation">
         <Brand />
         <nav aria-label="Menu principal">
-          {navigation.slice(0, 5).map((item, index) => (
-            <a
-              className={`mobile-nav-link${index === 0 ? " active" : ""}`}
+          {navigation.slice(0, 5).map((item) => (
+            <Link
+              className={`mobile-nav-link${item.href === activeHref ? " active" : ""}`}
               href={item.href}
               key={item.label}
               aria-label={item.label}
-              aria-current={index === 0 ? "page" : undefined}
+              aria-current={item.href === activeHref ? "page" : undefined}
             >
               <Icon name={item.icon} size={19} />
               <span>{item.label}</span>
-            </a>
+            </Link>
           ))}
         </nav>
       </div>
@@ -621,6 +710,13 @@ type InvestmentFormState = {
   broker: string;
 };
 
+type ValidatedTicker = {
+  ticker: string;
+  companyName: string | null;
+  price: number | null;
+  referenceDate: string | null;
+};
+
 type InvestmentDetails = {
   type: MovementType;
   assetClass: AssetClass;
@@ -658,9 +754,16 @@ function useModalDismiss(onClose: () => void) {
 function InvestmentModal({
   onClose,
   onSubmit,
+  onLookupTicker,
+  getAvailableQuantity,
 }: {
   onClose: () => void;
   onSubmit: (investment: InvestmentDetails) => Promise<string | null>;
+  onLookupTicker: (
+    ticker: string,
+    retryUnavailable?: boolean,
+  ) => Promise<MarketQuoteResult>;
+  getAvailableQuantity: (ticker: string) => number;
 }) {
   const [form, setForm] = useState<InvestmentFormState>({
     type: "",
@@ -674,20 +777,110 @@ function InvestmentModal({
   });
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [validatedTicker, setValidatedTicker] = useState<ValidatedTicker | null>(null);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const [isLookingUp, setIsLookingUp] = useState(false);
+  const lookupGeneration = useRef(0);
 
   useModalDismiss(onClose);
 
+  const normalizedTicker = normalizeTicker(form.ticker);
+  const isTickerValidated =
+    isValidTicker(normalizedTicker) &&
+    validatedTicker?.ticker === normalizedTicker;
   const quantity = parseNumericInput(form.quantity);
   const unitPrice = parseNumericInput(form.unitPrice);
   const fees = parseNumericInput(form.fees);
-  const subtotal =
-    Number.isFinite(quantity) && Number.isFinite(unitPrice)
+  const availableQuantity = getAvailableQuantity(normalizedTicker);
+  const operationSubtotal =
+    Number.isFinite(quantity) &&
+    quantity > 0 &&
+    Number.isFinite(unitPrice) &&
+    unitPrice > 0 &&
+    Number.isFinite(quantity * unitPrice)
       ? quantity * unitPrice
-      : 0;
-  const total =
-    form.type === "venda"
-      ? subtotal - (Number.isFinite(fees) ? fees : 0)
-      : subtotal + (Number.isFinite(fees) ? fees : 0);
+      : null;
+  const calculatedOperationTotal =
+    operationSubtotal !== null &&
+    Boolean(form.type) &&
+    Number.isFinite(fees) &&
+    fees >= 0
+      ? form.type === "venda"
+        ? operationSubtotal - fees
+        : operationSubtotal + fees
+      : null;
+  const operationTotal =
+    calculatedOperationTotal !== null && Number.isFinite(calculatedOperationTotal)
+      ? calculatedOperationTotal
+      : null;
+  const saleQuantityExceeded =
+    form.type === "venda" &&
+    isTickerValidated &&
+    Number.isFinite(quantity) &&
+    quantity > availableQuantity + Number.EPSILON;
+  const canSubmit =
+    Boolean(form.type) &&
+    Boolean(form.assetClass) &&
+    isTickerValidated &&
+    operationSubtotal !== null &&
+    operationTotal !== null &&
+    Number.isFinite(fees) &&
+    fees >= 0 &&
+    isValidOperationDate(form.date) &&
+    !saleQuantityExceeded;
+
+  async function handleTickerLookup() {
+    if (isLookingUp || isSubmitting) return;
+    setLookupError(null);
+    setError(null);
+
+    const ticker = normalizeTicker(form.ticker);
+    if (!isValidTicker(ticker)) {
+      setValidatedTicker(null);
+      setLookupError("Informe um ticker válido.");
+      return;
+    }
+    if (validatedTicker?.ticker === ticker) return;
+
+    const requestGeneration = ++lookupGeneration.current;
+    setIsLookingUp(true);
+    setForm((current) => ({ ...current, ticker }));
+
+    try {
+      const result = await onLookupTicker(ticker, true);
+      if (lookupGeneration.current !== requestGeneration) return;
+
+      if (result.status === "error") {
+        const messages = {
+          "not-found": "Ativo não encontrado. Confira o ticker informado.",
+          "ticker-mismatch":
+            "Ticker não encontrado exatamente. Confira o código informado.",
+          "rate-limit":
+            "Limite diário de consultas de mercado atingido. Tente novamente mais tarde.",
+          unavailable: "Não foi possível consultar o ativo agora. Tente novamente.",
+        } as const;
+        setValidatedTicker(null);
+        setLookupError(messages[result.reason]);
+        return;
+      }
+
+      setValidatedTicker({
+        ticker,
+        companyName: result.data.corporate_name?.trim() || null,
+        price: normalizeMarketNumber(result.data.close_price),
+        referenceDate: result.data.reference_date ?? null,
+      });
+    } catch {
+      if (lookupGeneration.current === requestGeneration) {
+        setValidatedTicker(null);
+        setLookupError("Não foi possível consultar o ativo agora. Tente novamente.");
+      }
+    } finally {
+      if (lookupGeneration.current === requestGeneration) {
+        setIsLookingUp(false);
+      }
+    }
+  }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -696,17 +889,31 @@ function InvestmentModal({
 
     if (!form.type) return setError("Selecione o tipo de movimentação.");
     if (!form.assetClass) return setError("Selecione a classe do ativo.");
-    const ticker = form.ticker.trim().toUpperCase();
-    if (!ticker) return setError("Informe o ativo ou ticker.");
-    if (!form.date) return setError("Informe a data da operação.");
+    const ticker = normalizeTicker(form.ticker);
+    if (!isValidTicker(ticker)) return setError("Informe um ticker válido.");
+    if (validatedTicker?.ticker !== ticker) {
+      return setError("Clique em Buscar ativo e valide o ticker antes de registrar.");
+    }
+    if (!isValidOperationDate(form.date)) return setError("Informe uma data válida.");
     if (!Number.isFinite(quantity) || quantity <= 0) {
       return setError("A quantidade deve ser maior que zero.");
     }
     if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
-      return setError("O preço unitário deve ser maior que zero.");
+      return setError("O preço da operação deve ser maior que zero.");
     }
     if (!Number.isFinite(fees) || fees < 0) {
       return setError("As taxas não podem ser negativas.");
+    }
+    if (operationSubtotal === null || operationTotal === null) {
+      return setError("Confira a quantidade, o preço da operação e as taxas.");
+    }
+    if (
+      form.type === "venda" &&
+      quantity > availableQuantity + Number.EPSILON
+    ) {
+      return setError(
+        `Você possui apenas ${formatQuantity(availableQuantity)} unidades deste ativo.`,
+      );
     }
 
     setIsSubmitting(true);
@@ -795,22 +1002,82 @@ function InvestmentModal({
                 <option value="Ação">Ação</option>
                 <option value="FII">FII</option>
                 <option value="ETF">ETF</option>
+                <option value="BDR" disabled>BDR — Em breve</option>
                 <option value="Renda Fixa">Renda Fixa</option>
+                <option value="Criptomoeda" disabled>Criptomoeda — Em breve</option>
+                <option value="Outro" disabled>Outro — Em breve</option>
               </select>
+              <small className="asset-class-help">
+                Confirme a classe do ativo antes de registrar.
+              </small>
             </label>
-            <label className="form-field">
-              <span>Ativo / ticker <b>*</b></span>
-              <input
-                type="text"
-                required
-                autoFocus
-                autoCapitalize="characters"
-                autoComplete="off"
-                placeholder="Ex.: PETR4, BBAS3, HGLG11"
-                value={form.ticker}
-                onChange={(event) => setForm((current) => ({ ...current, ticker: event.target.value }))}
-              />
-            </label>
+            <div className="form-field ticker-form-field">
+              <label className="ticker-field-label" htmlFor="investment-ticker">
+                Ativo / ticker <b>*</b>
+              </label>
+              <div className="ticker-search-row">
+                <input
+                  id="investment-ticker"
+                  type="text"
+                  required
+                  autoFocus
+                  autoCapitalize="characters"
+                  autoComplete="off"
+                  placeholder="Ex.: PETR4, BBAS3, HGLG11"
+                  value={form.ticker}
+                  aria-invalid={Boolean(lookupError)}
+                  aria-describedby={
+                    lookupError
+                      ? "ticker-lookup-error"
+                      : validatedTicker
+                        ? "ticker-found-card"
+                        : undefined
+                  }
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    const nextTicker = normalizeTicker(value);
+                    if (nextTicker !== normalizedTicker) {
+                      lookupGeneration.current += 1;
+                      setIsLookingUp(false);
+                    }
+                    if (validatedTicker?.ticker !== nextTicker) {
+                      setValidatedTicker(null);
+                    }
+                    setLookupError(null);
+                    setError(null);
+                    setForm((current) => ({ ...current, ticker: value }));
+                  }}
+                />
+                <button
+                  className="ticker-search-button"
+                  type="button"
+                  disabled={isLookingUp || isSubmitting}
+                  onClick={() => void handleTickerLookup()}
+                >
+                  {isLookingUp ? "Buscando..." : "Buscar ativo"}
+                </button>
+              </div>
+              {lookupError && (
+                <p className="ticker-lookup-error" id="ticker-lookup-error" role="alert">
+                  {lookupError}
+                </p>
+              )}
+              {validatedTicker && (
+                <div className="ticker-found-card" id="ticker-found-card" role="status">
+                  <strong>Ativo encontrado</strong>
+                  <b>{validatedTicker.ticker}</b>
+                  <span>{validatedTicker.companyName || "Nome não disponível"}</span>
+                  <small>
+                    Cotação de referência: {validatedTicker.price === null
+                      ? "—"
+                      : formatCurrency(validatedTicker.price)}
+                  </small>
+                  <small>
+                    Data de referência: {formatReferenceDate(validatedTicker.referenceDate) ?? "—"}
+                  </small>
+                </div>
+              )}
+            </div>
             <label className="form-field">
               <span>Data da operação <b>*</b></span>
               <input
@@ -820,19 +1087,40 @@ function InvestmentModal({
                 onChange={(event) => setForm((current) => ({ ...current, date: event.target.value }))}
               />
             </label>
-            <label className="form-field">
-              <span>Quantidade <b>*</b></span>
+            <div className="form-field">
+              <label className="ticker-field-label" htmlFor="investment-quantity">
+                Quantidade <b>*</b>
+              </label>
               <input
+                id="investment-quantity"
                 type="text"
                 inputMode="decimal"
                 required
                 placeholder="Ex.: 10 ou 1,5"
                 value={form.quantity}
+                aria-invalid={saleQuantityExceeded}
+                aria-describedby={
+                  form.type === "venda" && isTickerValidated
+                    ? saleQuantityExceeded
+                      ? "available-quantity-hint quantity-sale-error"
+                      : "available-quantity-hint"
+                    : undefined
+                }
                 onChange={(event) => setForm((current) => ({ ...current, quantity: event.target.value }))}
               />
-            </label>
+              {form.type === "venda" && isTickerValidated && (
+                <small className="available-quantity" id="available-quantity-hint">
+                  Quantidade disponível: {formatQuantity(availableQuantity)}
+                </small>
+              )}
+              {saleQuantityExceeded && (
+                <p className="quantity-sale-error" id="quantity-sale-error" role="alert">
+                  Você possui apenas {formatQuantity(availableQuantity)} unidades deste ativo.
+                </p>
+              )}
+            </div>
             <label className="form-field">
-              <span>Preço unitário <b>*</b></span>
+              <span>Preço da operação <b>*</b></span>
               <span className="money-input">
                 <span>R$</span>
                 <input
@@ -844,6 +1132,9 @@ function InvestmentModal({
                   onChange={(event) => setForm((current) => ({ ...current, unitPrice: event.target.value }))}
                 />
               </span>
+              <small className="operation-price-help">
+                Informe o preço efetivamente pago ou recebido nesta operação.
+              </small>
             </label>
             <label className="form-field">
               <span>Taxas</span>
@@ -871,17 +1162,41 @@ function InvestmentModal({
 
           {error && <p className="form-error" role="alert">{error}</p>}
 
-          <div className="total-highlight" aria-live="polite">
-            <div>
+          <div className="total-highlight operation-summary-card" aria-live="polite">
+            <div className="operation-summary-content">
               <span>Valor total da operação</span>
-              <small>{form.type === "venda" ? "Valor bruto menos taxas" : "Valor bruto mais taxas"}</small>
+              {operationSubtotal === null ? (
+                <small>Informe quantidade e preço da operação.</small>
+              ) : (
+                <div className="operation-breakdown">
+                  <p className="operation-line">
+                    <span>{formatQuantity(quantity)} × {formatCurrency(unitPrice)}</span>
+                    <strong>{formatCurrency(operationSubtotal)}</strong>
+                  </p>
+                  <p className="operation-line">
+                    <span>Taxas</span>
+                    <strong>
+                      {Number.isFinite(fees) && fees >= 0 ? formatCurrency(fees) : "—"}
+                    </strong>
+                  </p>
+                  <p className="operation-line operation-total-line">
+                    <span>Total da operação</span>
+                    <strong>
+                      {operationTotal === null ? "—" : formatCurrency(operationTotal)}
+                    </strong>
+                  </p>
+                </div>
+              )}
             </div>
-            <strong>{formatCurrency(total)}</strong>
           </div>
 
           <footer className="modal-actions">
             <button className="secondary-button" type="button" onClick={onClose} disabled={isSubmitting}>Cancelar</button>
-            <button className="primary-button modal-submit" type="submit" disabled={isSubmitting}>
+            <button
+              className="primary-button modal-submit"
+              type="submit"
+              disabled={!canSubmit || isSubmitting || isLookingUp}
+            >
               <Icon name="plus" size={17} /> {isSubmitting ? "Salvando..." : "Registrar investimento"}
             </button>
           </footer>
@@ -1148,22 +1463,8 @@ function PortfolioTable({
           </thead>
           <tbody>
             {assets.map((asset, index) => {
-              const performance =
-                asset.price === null || !Number.isFinite(asset.average) || asset.average <= 0
-                  ? null
-                  : ((asset.price - asset.average) / asset.average) * 100;
-              const marketValue =
-                asset.price !== null && Number.isFinite(asset.quantity * asset.price)
-                  ? asset.quantity * asset.price
-                  : null;
-              const costValue =
-                Number.isFinite(asset.quantity * asset.average)
-                  ? asset.quantity * asset.average
-                  : null;
-              const unrealizedResult =
-                marketValue !== null && costValue !== null
-                  ? marketValue - costValue
-                  : null;
+              const { performance, marketValue, unrealizedResult } =
+                calculateAssetValuation(asset);
 
               return (
                 <tr key={asset.ticker}>
@@ -1425,7 +1726,9 @@ function SuccessToast({
       <span className="toast-check"><Icon name="check" size={17} /></span>
       <span className="toast-copy">
         <strong>Investimento registrado com sucesso!</strong>
-        <small>{movementLabel} · {formatQuantity(investment.quantity)} {investment.ticker}</small>
+        <small>
+          {movementLabel} de {formatQuantity(investment.quantity)} {investment.ticker} registrada.
+        </small>
       </span>
       <button type="button" className="toast-close" aria-label="Fechar notificação" onClick={onClose}>
         <Icon name="close" size={16} />
@@ -1434,7 +1737,461 @@ function SuccessToast({
   );
 }
 
-export function Dashboard() {
+const walletClasses: {
+  assetClass: AssetClass;
+  label: string;
+  color: string;
+}[] = [
+  { assetClass: "Ação", label: "Ações", color: "var(--green-600)" },
+  { assetClass: "FII", label: "FIIs", color: "var(--mint-500)" },
+  { assetClass: "ETF", label: "ETFs", color: "var(--blue-400)" },
+  { assetClass: "Renda Fixa", label: "Renda Fixa", color: "var(--gold-400)" },
+];
+
+function WalletPageContent({
+  assets,
+  movements,
+  totalInvested,
+  currentMarketValue,
+  quotedCost,
+  totalMarketReturn,
+  missingQuoteCount,
+  marketFieldsLoading,
+  marketStatus,
+  onRegister,
+  onShowMovements,
+  onSelectAsset,
+}: {
+  assets: DisplayAsset[];
+  movements: InvestmentMovement[];
+  totalInvested: number;
+  currentMarketValue: number;
+  quotedCost: number;
+  totalMarketReturn: number | null;
+  missingQuoteCount: number;
+  marketFieldsLoading: boolean;
+  marketStatus: "idle" | "loading" | "ready";
+  onRegister: () => void;
+  onShowMovements: () => void;
+  onSelectAsset: (ticker: string) => void;
+}) {
+  const isEmpty = movements.length === 0;
+  const positions = assets.map((asset) => {
+    return {
+      asset,
+      ...calculateAssetValuation(asset, currentMarketValue),
+    };
+  });
+  const referenceDates = [
+    ...new Set(
+      assets
+        .map((asset) => formatReferenceDate(asset.referenceDate))
+        .filter((date): date is string => date !== null),
+    ),
+  ];
+  const referenceText = assets.some((asset) => asset.quoteLoading)
+    ? "Carregando datas de referência..."
+    : referenceDates.length > 1
+      ? "As datas de referência podem variar por ativo."
+      : referenceDates.length === 1
+        ? `Dados de mercado com referência em ${referenceDates[0]}.`
+        : "Data de referência indisponível.";
+  const latestMovements = [...movements]
+    .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt))
+    .slice(0, 5);
+  const quotedPositions = positions.filter((position) => position.marketValue !== null);
+  const distribution = walletClasses.map((item) => {
+    const classPositions = positions.filter(
+      (position) => position.asset.assetClass === item.assetClass,
+    );
+    const classQuotedPositions = classPositions.filter(
+      (position) => position.marketValue !== null,
+    );
+    const value = classQuotedPositions.reduce(
+      (total, position) => total + (position.marketValue ?? 0),
+      0,
+    );
+    const percentage =
+      classQuotedPositions.length > 0 && currentMarketValue > 0
+        ? (value / currentMarketValue) * 100
+        : classPositions.length === 0
+          ? 0
+          : null;
+
+    return {
+      ...item,
+      value: classPositions.length > 0 && classQuotedPositions.length === 0
+        ? null
+        : value,
+      percentage,
+      partial: classQuotedPositions.length > 0 &&
+        classQuotedPositions.length < classPositions.length,
+    };
+  });
+  const concentration = [...quotedPositions].sort(
+    (a, b) => (b.marketValue ?? 0) - (a.marketValue ?? 0),
+  );
+
+  return (
+    <>
+      <section className="wallet-page-heading">
+        <div>
+          <p className="wallet-eyebrow">CARTEIRA DE INVESTIMENTOS</p>
+          <h1>Minha Carteira</h1>
+          <p className="wallet-page-subtitle">
+            Acompanhe suas posições, resultados e distribuição.
+          </p>
+        </div>
+        <button className="primary-button" onClick={onRegister} type="button">
+          <Icon name="plus" size={18} /> Registrar investimento
+        </button>
+      </section>
+
+      {isEmpty ? (
+        <section className="wallet-empty-state panel">
+          <span className="wallet-empty-icon"><Icon name="wallet" size={25} /></span>
+          <h2>Sua carteira ainda está vazia.</h2>
+          <p>Registre seu primeiro investimento para começar a acompanhar sua evolução.</p>
+          <button className="primary-button" onClick={onRegister} type="button">
+            <Icon name="plus" size={17} /> Registrar primeiro investimento
+          </button>
+        </section>
+      ) : (
+        <>
+          {marketStatus === "ready" && missingQuoteCount > 0 && (
+            <p className="market-warning wallet-market-warning" role="status">
+              {missingQuoteCount === 1
+                ? "1 ativo está sem dados de mercado."
+                : `${missingQuoteCount} ativos estão sem dados de mercado.`}
+            </p>
+          )}
+
+          <section className="metrics-grid wallet-metrics" aria-label="Resumo da carteira">
+            <MetricCard
+              label="Patrimônio atual"
+              value={quotedPositions.length > 0 ? formatCurrency(currentMarketValue) : "—"}
+              note="Soma das posições com cotação disponível"
+              icon="wallet"
+              iconClass="metric-icon-green"
+              loading={marketFieldsLoading}
+            />
+            <MetricCard
+              label="Total investido"
+              value={formatCurrency(totalInvested)}
+              note="Custo das posições atuais"
+              icon="assets"
+              iconClass="metric-icon-blue"
+            />
+            <MetricCard
+              label="Resultado não realizado"
+              value={
+                quotedPositions.length > 0
+                  ? formatSignedCurrency(currentMarketValue - quotedCost)
+                  : "—"
+              }
+              note="Considera ativos com cotação disponível"
+              icon="overview"
+              iconClass="metric-icon-purple"
+              loading={marketFieldsLoading}
+            />
+            <MetricCard
+              label="Rentabilidade da carteira"
+              value={formatPercentage(totalMarketReturn)}
+              note="Sobre o custo dos ativos cotados"
+              icon="overview"
+              iconClass="metric-icon-gold"
+              loading={marketFieldsLoading}
+            />
+          </section>
+
+          <section className="panel wallet-positions-panel" aria-labelledby="wallet-positions-title">
+            <div className="wallet-section-heading">
+              <div>
+                <h2 id="wallet-positions-title">Posições</h2>
+                <p>Resultados calculados com base nas cotações disponíveis.</p>
+              </div>
+              <span className="wallet-position-count">
+                {assets.length} {assets.length === 1 ? "ativo" : "ativos"}
+              </span>
+            </div>
+            <p className="market-reference wallet-reference">{referenceText}</p>
+            {assets.length === 0 ? (
+              <p className="wallet-no-positions">
+                Não há posições abertas. Suas movimentações continuam disponíveis no histórico.
+              </p>
+            ) : (
+              <>
+                <div className="wallet-positions-table-wrap">
+                  <table className="wallet-positions-table">
+                    <thead>
+                      <tr>
+                        <th>Ativo</th>
+                        <th>Nome</th>
+                        <th>Classe</th>
+                        <th className="align-right">Quantidade</th>
+                        <th className="align-right">Preço médio</th>
+                        <th className="align-right">Custo total</th>
+                        <th className="align-right">Cotação atual</th>
+                        <th className="align-right">Valor atual</th>
+                        <th className="align-right">Resultado</th>
+                        <th className="align-right">Rentabilidade</th>
+                        <th className="align-right">Peso</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {positions.map((position) => {
+                        const { asset } = position;
+                        const resultClass =
+                          position.unrealizedResult === null
+                            ? ""
+                            : position.unrealizedResult >= 0
+                              ? "positive-return"
+                              : "negative-return";
+                        return (
+                          <tr key={asset.ticker}>
+                            <td>
+                              <button
+                                className="asset-ticker-button"
+                                type="button"
+                                onClick={() => onSelectAsset(asset.ticker)}
+                              >
+                                {asset.ticker}
+                              </button>
+                            </td>
+                            <td className="wallet-company-name">{asset.name || "—"}</td>
+                            <td>{asset.assetClass}</td>
+                            <td className="align-right">{formatQuantity(asset.quantity)}</td>
+                            <td className="align-right">{formatCurrency(asset.average)}</td>
+                            <td className="align-right">
+                              {position.costValue === null ? "—" : formatCurrency(position.costValue)}
+                            </td>
+                            <td className="align-right">
+                              {asset.quoteLoading && asset.price === null ? (
+                                <span className="market-skeleton" aria-label="Carregando cotação" />
+                              ) : asset.price === null ? "—" : formatCurrency(asset.price)}
+                            </td>
+                            <td className="align-right">
+                              {asset.quoteLoading ? (
+                                <span className="market-skeleton" aria-label="Carregando valor atual" />
+                              ) : position.marketValue === null
+                                ? "—"
+                                : formatCurrency(position.marketValue)}
+                            </td>
+                            <td className={`align-right ${resultClass}`}>
+                              {asset.quoteLoading ? (
+                                <span className="market-skeleton" aria-label="Carregando resultado" />
+                              ) : formatSignedCurrency(position.unrealizedResult)}
+                            </td>
+                            <td className={`align-right ${resultClass}`}>
+                              {asset.quoteLoading ? (
+                                <span className="market-skeleton" aria-label="Carregando rentabilidade" />
+                              ) : formatPercentage(position.performance)}
+                            </td>
+                            <td className="align-right">
+                              {asset.quoteLoading ? (
+                                <span className="market-skeleton" aria-label="Carregando peso" />
+                              ) : asset.price === null
+                                ? "—"
+                                : formatSharePercentage(position.weight)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="wallet-position-cards">
+                  {positions.map((position) => {
+                    const { asset } = position;
+                    const resultClass =
+                      position.unrealizedResult === null
+                        ? ""
+                        : position.unrealizedResult >= 0
+                          ? "positive-return"
+                          : "negative-return";
+                    return (
+                      <article className="wallet-position-card" key={asset.ticker}>
+                        <header>
+                          <div>
+                            <button
+                              className="asset-ticker-button"
+                              type="button"
+                              onClick={() => onSelectAsset(asset.ticker)}
+                            >
+                              {asset.ticker}
+                            </button>
+                            <span>{asset.name || "Nome não disponível"}</span>
+                          </div>
+                          <span className="wallet-position-class">{asset.assetClass}</span>
+                        </header>
+                        <dl>
+                          <div><dt>Quantidade</dt><dd>{formatQuantity(asset.quantity)}</dd></div>
+                          <div><dt>Preço médio</dt><dd>{formatCurrency(asset.average)}</dd></div>
+                          <div><dt>Custo total</dt><dd>{position.costValue === null ? "—" : formatCurrency(position.costValue)}</dd></div>
+                          <div>
+                            <dt>Cotação atual</dt>
+                            <dd>{asset.quoteLoading && asset.price === null
+                              ? <span className="market-skeleton" aria-label="Carregando cotação" />
+                              : asset.price === null ? "—" : formatCurrency(asset.price)}</dd>
+                          </div>
+                          <div>
+                            <dt>Valor atual</dt>
+                            <dd>{asset.quoteLoading
+                              ? <span className="market-skeleton" aria-label="Carregando valor atual" />
+                              : position.marketValue === null ? "—" : formatCurrency(position.marketValue)}</dd>
+                          </div>
+                          <div>
+                            <dt>Resultado</dt>
+                            <dd className={resultClass}>{asset.quoteLoading
+                              ? <span className="market-skeleton" aria-label="Carregando resultado" />
+                              : formatSignedCurrency(position.unrealizedResult)}</dd>
+                          </div>
+                          <div>
+                            <dt>Rentabilidade</dt>
+                            <dd className={resultClass}>{asset.quoteLoading
+                              ? <span className="market-skeleton" aria-label="Carregando rentabilidade" />
+                              : formatPercentage(position.performance)}</dd>
+                          </div>
+                          <div>
+                            <dt>Peso na carteira</dt>
+                            <dd>{asset.quoteLoading
+                              ? <span className="market-skeleton" aria-label="Carregando peso" />
+                              : asset.price === null ? "—" : formatSharePercentage(position.weight)}</dd>
+                          </div>
+                        </dl>
+                      </article>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </section>
+
+          <div className="wallet-insights-grid">
+            <section className="panel wallet-insight-panel" aria-labelledby="class-distribution-title">
+              <div className="wallet-section-heading">
+                <div>
+                  <h2 id="class-distribution-title">Distribuição por classe</h2>
+                  <p>Participação pelo valor atual dos ativos cotados.</p>
+                </div>
+              </div>
+              <div className="wallet-class-list">
+                {distribution.map((item) => (
+                  <div className="wallet-class-row" key={item.assetClass}>
+                    <div className="wallet-class-label">
+                      <span>{item.label}</span>
+                      <strong>{item.value === null ? "—" : formatCurrency(item.value)}</strong>
+                    </div>
+                    <div className="wallet-class-track" aria-hidden="true">
+                      <span
+                        style={{
+                          width: item.percentage === null
+                            ? "0%"
+                            : `${Math.max(0, Math.min(100, item.percentage))}%`,
+                          backgroundColor: item.color,
+                        }}
+                      />
+                    </div>
+                    <div className="wallet-class-foot">
+                      <span>{item.partial ? "Parcial · há ativo sem cotação" : " "}</span>
+                      <strong>{formatSharePercentage(item.percentage)}</strong>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            <section className="panel wallet-insight-panel" aria-labelledby="asset-concentration-title">
+              <div className="wallet-section-heading">
+                <div>
+                  <h2 id="asset-concentration-title">Concentração por ativo</h2>
+                  <p>Peso calculado sobre o patrimônio cotado.</p>
+                </div>
+              </div>
+              {concentration.length === 0 ? (
+                <p className="wallet-no-positions">A concentração estará disponível quando houver cotações.</p>
+              ) : (
+                <div className="wallet-concentration-list">
+                  {concentration.map(({ asset, weight }) => (
+                    <div className="wallet-concentration-row" key={asset.ticker}>
+                      <div>
+                        <button
+                          className="asset-ticker-button"
+                          type="button"
+                          onClick={() => onSelectAsset(asset.ticker)}
+                        >
+                          {asset.ticker}
+                        </button>
+                        <strong>{formatSharePercentage(weight)}</strong>
+                      </div>
+                      <div className="wallet-class-track" aria-hidden="true">
+                        <span
+                          style={{
+                            width: weight === null
+                              ? "0%"
+                              : `${Math.max(0, Math.min(100, weight))}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+
+          <section className="panel wallet-movements-panel" aria-labelledby="latest-movements-title">
+            <div className="wallet-section-heading">
+              <div>
+                <h2 id="latest-movements-title">Últimas movimentações</h2>
+                <p>Suas 5 operações mais recentes.</p>
+              </div>
+              <button
+                className="text-link movement-trigger"
+                type="button"
+                onClick={onShowMovements}
+              >
+                Ver todas <Icon name="arrow" size={15} />
+              </button>
+            </div>
+            <div className="wallet-latest-table-wrap">
+              <table className="wallet-latest-table">
+                <thead>
+                  <tr>
+                    <th>Data</th>
+                    <th>Operação</th>
+                    <th>Ativo</th>
+                    <th className="align-right">Quantidade</th>
+                    <th className="align-right">Preço</th>
+                    <th className="align-right">Valor total</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {latestMovements.map((movement) => (
+                    <tr key={movement.id}>
+                      <td>{formatReferenceDate(movement.date) ?? "—"}</td>
+                      <td>
+                        <span className={`movement-badge ${movement.type}`}>
+                          {movement.type === "compra" ? "Compra" : "Venda"}
+                        </span>
+                      </td>
+                      <td className="history-ticker">{movement.ticker}</td>
+                      <td className="align-right">{formatQuantity(movement.quantity)}</td>
+                      <td className="align-right">{formatCurrency(movement.unitPrice)}</td>
+                      <td className="align-right value-cell">{formatCurrency(movement.totalValue)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </>
+      )}
+    </>
+  );
+}
+
+export function Dashboard({ view = "overview" }: { view?: "overview" | "portfolio" }) {
   const router = useRouter();
   const [authStatus, setAuthStatus] = useState<
     | { status: "loading" }
@@ -1462,6 +2219,38 @@ export function Dashboard() {
   const closeModal = useCallback(() => setIsModalOpen(false), []);
   const closeHistory = useCallback(() => setIsHistoryOpen(false), []);
   const closeAssetDetails = useCallback(() => setSelectedAssetTicker(null), []);
+  const getMarketQuote = useCallback((
+    ticker: string,
+    retryUnavailable = false,
+  ) => {
+    const normalized = normalizeTicker(ticker);
+    const cachedResult = marketQuoteResultsRef.current.get(normalized);
+    const shouldRetry =
+      retryUnavailable &&
+      cachedResult?.status === "error" &&
+      cachedResult.reason === "unavailable";
+    if (cachedResult && !shouldRetry) return Promise.resolve(cachedResult);
+    if (shouldRetry) marketQuoteResultsRef.current.delete(normalized);
+
+    const pendingRequest = marketQuoteRequestsRef.current.get(normalized);
+    if (pendingRequest && !shouldRetry) return pendingRequest;
+
+    const request = fetchMarketQuote(normalized).then((result) => {
+      marketQuoteResultsRef.current.set(normalized, result);
+      setMarketQuotes((current) => ({ ...current, [normalized]: result }));
+      return result;
+    });
+    marketQuoteRequestsRef.current.set(normalized, request);
+    return request;
+  }, []);
+  const getAvailableQuantity = useCallback((ticker: string) => {
+    const result = recalculatePortfolio(movements);
+    if (result.error) return 0;
+    const asset = result.portfolio.find(
+      (position) => normalizeTicker(position.ticker) === normalizeTicker(ticker),
+    );
+    return asset?.quantity ?? 0;
+  }, [movements]);
 
   useEffect(() => {
     let active = true;
@@ -1601,20 +2390,7 @@ export function Dashboard() {
     void Promise.resolve().then(async () => {
       if (!active) return;
 
-      for (const ticker of tickers) {
-        if (
-          marketQuoteResultsRef.current.has(ticker) ||
-          marketQuoteRequestsRef.current.has(ticker)
-        ) {
-          continue;
-        }
-
-        const request = fetchMarketQuote(ticker).then((result) => {
-          marketQuoteResultsRef.current.set(ticker, result);
-          return result;
-        });
-        marketQuoteRequestsRef.current.set(ticker, request);
-      }
+      for (const ticker of tickers) void getMarketQuote(ticker);
 
       setMarketStatus(
         tickers.some((ticker) => !marketQuoteResultsRef.current.has(ticker))
@@ -1624,9 +2400,7 @@ export function Dashboard() {
       const settledResults = await Promise.allSettled(
         tickers.map(async (ticker) => ({
           ticker,
-          result:
-            marketQuoteResultsRef.current.get(ticker) ??
-            (await marketQuoteRequestsRef.current.get(ticker)!),
+          result: await getMarketQuote(ticker),
         })),
       );
       if (!active) return;
@@ -1639,6 +2413,7 @@ export function Dashboard() {
             ? settled.value.result
             : {
                 status: "error",
+                reason: "unavailable",
                 message: "Cotação temporariamente indisponível",
               };
       });
@@ -1649,7 +2424,7 @@ export function Dashboard() {
     return () => {
       active = false;
     };
-  }, [movements, portfolioStatus]);
+  }, [getMarketQuote, movements, portfolioStatus]);
 
   async function signOut() {
     setIsSigningOut(true);
@@ -1785,7 +2560,7 @@ export function Dashboard() {
   const isDemonstration = movements.length === 0;
   const recalculatedPortfolio = recalculatePortfolio(movements);
   const portfolio =
-    portfolioStatus === "ready" && isDemonstration
+    portfolioStatus === "ready" && isDemonstration && view === "overview"
       ? initialAssets
       : recalculatedPortfolio.portfolio;
   const displayPortfolio: DisplayAsset[] = portfolio.map((asset) => {
@@ -1895,10 +2670,18 @@ export function Dashboard() {
 
   return (
     <div className="app-shell">
-      <Sidebar userName={fullName} userInitials={userInitials} />
-      <main className="main-content" id="overview">
+      <Sidebar
+        userName={fullName}
+        userInitials={userInitials}
+        activeHref={view === "portfolio" ? "/carteira" : "/"}
+      />
+      <main className="main-content" id={view === "portfolio" ? "portfolio" : "overview"}>
         <header className="topbar">
-          <div className="breadcrumb"><span>Início</span><Icon name="chevron" size={14} /><strong>Visão geral</strong></div>
+          <div className="breadcrumb">
+            <Link href="/">Início</Link>
+            <Icon name="chevron" size={14} />
+            <strong>{view === "portfolio" ? "Minha Carteira" : "Visão geral"}</strong>
+          </div>
           <div className="topbar-actions">
             <button className="icon-button notification-button" aria-label="Notificações">
               <Icon name="bell" size={19} /><span />
@@ -1923,6 +2706,8 @@ export function Dashboard() {
         {signOutError && <p className="signout-error" role="alert">{signOutError}</p>}
 
         <div className="dashboard-body">
+          {view === "overview" ? (
+            <>
           <section className="welcome-row">
             <div>
               <p className="welcome-date"><Icon name="calendar" size={15} /> QUARTA-FEIRA, 03 DE DEZEMBRO</p>
@@ -2040,9 +2825,33 @@ export function Dashboard() {
           />
           <NextContributionCard isDemonstration={isDemonstration} />
           <footer className="dashboard-footer">Seus dados são privados e estão sempre sob seu controle. <span>APORTEI <b>·</b> 2026</span></footer>
+            </>
+          ) : (
+            <WalletPageContent
+              assets={displayPortfolio}
+              movements={movements}
+              totalInvested={totalInvested}
+              currentMarketValue={currentMarketValue}
+              quotedCost={quotedCost}
+              totalMarketReturn={totalMarketReturn}
+              missingQuoteCount={missingQuoteCount}
+              marketFieldsLoading={marketFieldsLoading}
+              marketStatus={marketStatus}
+              onRegister={() => setIsModalOpen(true)}
+              onShowMovements={() => setIsHistoryOpen(true)}
+              onSelectAsset={setSelectedAssetTicker}
+            />
+          )}
         </div>
       </main>
-      {isModalOpen && <InvestmentModal onClose={closeModal} onSubmit={registerInvestment} />}
+      {isModalOpen && (
+        <InvestmentModal
+          onClose={closeModal}
+          onSubmit={registerInvestment}
+          onLookupTicker={getMarketQuote}
+          getAvailableQuantity={getAvailableQuantity}
+        />
+      )}
       {selectedAssetTicker && (() => {
         const selectedAsset = displayPortfolio.find(
           (asset) => asset.ticker === selectedAssetTicker,

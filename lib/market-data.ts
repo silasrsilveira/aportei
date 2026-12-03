@@ -1,6 +1,7 @@
 export type MarketNumber = number | string | null;
 
 export type MarketFundamentals = {
+  queried_ticker?: string | null;
   ticker?: string | null;
   corporate_name?: string | null;
   reference_date?: string | null;
@@ -23,7 +24,11 @@ export type MarketRouteResponse = {
 
 export type MarketQuoteResult =
   | { status: "available"; data: MarketFundamentals }
-  | { status: "error"; message: string };
+  | {
+      status: "error";
+      reason: "not-found" | "ticker-mismatch" | "rate-limit" | "unavailable";
+      message: string;
+    };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -54,6 +59,7 @@ export function parseMarketFundamentals(
 
   const data = payload.data;
   return {
+    queried_ticker: normalizeMarketText(data.queried_ticker),
     ticker: normalizeMarketText(data.ticker),
     corporate_name: normalizeMarketText(data.corporate_name),
     reference_date: normalizeMarketText(data.reference_date),
@@ -67,6 +73,41 @@ export function parseMarketFundamentals(
     ebitda_margin: normalizeMarketValue(data.ebitda_margin),
     market_cap: normalizeMarketValue(data.market_cap),
   };
+}
+
+export function matchesMarketTicker(payload: unknown, requestedTicker: string) {
+  if (!isRecord(payload)) return false;
+
+  const data = isRecord(payload.data) ? payload.data : null;
+  const nestedData = data && isRecord(data.data) ? data.data : null;
+  const values = [
+    payload.queried_ticker,
+    payload.ticker,
+    data?.queried_ticker,
+    data?.ticker,
+    nestedData?.queried_ticker,
+    nestedData?.ticker,
+  ];
+  const returnedTickers = values.filter(
+    (value) => value !== undefined && value !== null,
+  );
+  const normalizedRequest = requestedTicker.trim().toUpperCase();
+
+  return (
+    returnedTickers.length > 0 &&
+    returnedTickers.every(
+      (value) =>
+        typeof value === "string" &&
+        value.trim().toUpperCase() === normalizedRequest,
+    )
+  );
+}
+
+export function isExactTickerNotFoundError(payload: unknown) {
+  return (
+    isRecord(payload) &&
+    payload.error === "Ativo não encontrado exatamente."
+  );
 }
 
 export function normalizeMarketNumber(

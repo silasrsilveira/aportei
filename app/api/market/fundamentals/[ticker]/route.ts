@@ -1,3 +1,5 @@
+import { matchesMarketTicker } from "@/lib/market-data";
+
 type RouteContext = {
   params: Promise<{ ticker: string }>;
 };
@@ -65,6 +67,10 @@ export async function GET(_request: Request, context: RouteContext) {
 
   if (containsSecret(data, apiKey)) {
     return jsonError("O provedor retornou uma resposta inválida.", 502);
+  }
+
+  if (!matchesMarketTicker(data, ticker)) {
+    return jsonError("Ativo não encontrado exatamente.", 404);
   }
 
   return Response.json(
