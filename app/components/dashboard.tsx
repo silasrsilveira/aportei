@@ -1,4 +1,14 @@
-import type { ReactNode } from "react";
+"use client";
+
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 
 type IconName =
   | "overview"
@@ -13,7 +23,9 @@ type IconName =
   | "arrow"
   | "calendar"
   | "bell"
-  | "chevron";
+  | "chevron"
+  | "close"
+  | "check";
 
 function Icon({
   name,
@@ -87,6 +99,8 @@ function Icon({
       </>
     ),
     chevron: <path d="m9 18 6-6-6-6" />,
+    close: <path d="m18 6-12 12M6 6l12 12" />,
+    check: <path d="m5 12 4 4L19 6" />,
   };
 
   return (
@@ -116,14 +130,298 @@ const navigation: { label: string; icon: IconName; href: string }[] = [
   { label: "Relatórios", icon: "reports", href: "#reports" },
 ];
 
-const assets = [
-  { ticker: "PETR4", name: "Petrobras", quantity: "120", average: "R$ 34,80", price: "R$ 38,42", return: "+10,40%", value: "R$ 4.610,40" },
-  { ticker: "BBAS3", name: "Banco do Brasil", quantity: "200", average: "R$ 25,10", price: "R$ 28,76", return: "+14,58%", value: "R$ 5.752,00" },
-  { ticker: "WEGE3", name: "WEG", quantity: "80", average: "R$ 36,40", price: "R$ 42,15", return: "+15,80%", value: "R$ 3.372,00" },
-  { ticker: "ITSA4", name: "Itaúsa", quantity: "350", average: "R$ 9,85", price: "R$ 10,92", return: "+10,86%", value: "R$ 3.822,00" },
-  { ticker: "HGLG11", name: "CSHG Logística", quantity: "24", average: "R$ 158,20", price: "R$ 164,90", return: "+4,23%", value: "R$ 3.957,60" },
-  { ticker: "MXRF11", name: "Maxi Renda", quantity: "410", average: "R$ 10,12", price: "R$ 10,38", return: "+2,57%", value: "R$ 4.255,80" },
+type AssetClass = "Ação" | "FII" | "ETF" | "Renda Fixa";
+type MovementType = "compra" | "venda";
+
+type PortfolioAsset = {
+  ticker: string;
+  name: string;
+  assetClass: AssetClass;
+  quantity: number;
+  average: number;
+  price: number;
+};
+
+const initialAssets: PortfolioAsset[] = [
+  { ticker: "PETR4", name: "Petrobras", assetClass: "Ação", quantity: 120, average: 34.8, price: 38.42 },
+  { ticker: "BBAS3", name: "Banco do Brasil", assetClass: "Ação", quantity: 200, average: 25.1, price: 28.76 },
+  { ticker: "WEGE3", name: "WEG", assetClass: "Ação", quantity: 80, average: 36.4, price: 42.15 },
+  { ticker: "ITSA4", name: "Itaúsa", assetClass: "Ação", quantity: 350, average: 9.85, price: 10.92 },
+  { ticker: "HGLG11", name: "CSHG Logística", assetClass: "FII", quantity: 24, average: 158.2, price: 164.9 },
+  { ticker: "MXRF11", name: "Maxi Renda", assetClass: "FII", quantity: 410, average: 10.12, price: 10.38 },
 ];
+
+const currencyFormatter = new Intl.NumberFormat("pt-BR", {
+  style: "currency",
+  currency: "BRL",
+});
+
+function formatCurrency(value: number) {
+  return currencyFormatter.format(value);
+}
+
+function formatQuantity(value: number) {
+  return new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 8 }).format(value);
+}
+
+function parseNumericInput(value: string) {
+  const normalized = value.trim().replace(/\s/g, "");
+  if (!normalized) return Number.NaN;
+
+  const decimalValue = normalized.includes(",")
+    ? normalized.replace(/\./g, "").replace(",", ".")
+    : normalized;
+  return Number(decimalValue);
+}
+
+function getToday() {
+  const today = new Date();
+  const year = today.getFullYear();
+  const month = String(today.getMonth() + 1).padStart(2, "0");
+  const day = String(today.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function isAssetClass(value: unknown): value is AssetClass {
+  return value === "Ação" || value === "FII" || value === "ETF" || value === "Renda Fixa";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function isPortfolioAsset(value: unknown): value is PortfolioAsset {
+  return (
+    isRecord(value) &&
+    typeof value.ticker === "string" &&
+    typeof value.name === "string" &&
+    isAssetClass(value.assetClass) &&
+    typeof value.quantity === "number" &&
+    Number.isFinite(value.quantity) &&
+    value.quantity > 0 &&
+    typeof value.average === "number" &&
+    Number.isFinite(value.average) &&
+    value.average > 0 &&
+    typeof value.price === "number" &&
+    Number.isFinite(value.price) &&
+    value.price > 0
+  );
+}
+
+function isInvestmentMovement(value: unknown): value is InvestmentMovement {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    value.id.length > 0 &&
+    (value.type === "compra" || value.type === "venda") &&
+    isAssetClass(value.assetClass) &&
+    typeof value.ticker === "string" &&
+    value.ticker.length > 0 &&
+    typeof value.date === "string" &&
+    !Number.isNaN(Date.parse(value.date)) &&
+    typeof value.quantity === "number" &&
+    Number.isFinite(value.quantity) &&
+    value.quantity > 0 &&
+    typeof value.unitPrice === "number" &&
+    Number.isFinite(value.unitPrice) &&
+    value.unitPrice > 0 &&
+    typeof value.fees === "number" &&
+    Number.isFinite(value.fees) &&
+    value.fees >= 0 &&
+    typeof value.broker === "string" &&
+    typeof value.totalValue === "number" &&
+    Number.isFinite(value.totalValue) &&
+    typeof value.createdAt === "string" &&
+    !Number.isNaN(Date.parse(value.createdAt))
+  );
+}
+
+function applyInvestmentToPortfolio(
+  portfolio: PortfolioAsset[],
+  investment: InvestmentDetails,
+): { portfolio: PortfolioAsset[]; error: string | null } {
+  const existingAsset = portfolio.find((asset) => asset.ticker === investment.ticker);
+
+  if (investment.type === "venda") {
+    const availableQuantity = existingAsset?.quantity ?? 0;
+    if (!existingAsset || investment.quantity > availableQuantity + Number.EPSILON) {
+      return {
+        portfolio,
+        error: `Quantidade indisponível. Você possui apenas ${formatQuantity(availableQuantity)} unidades deste ativo.`,
+      };
+    }
+
+    const remainingQuantity = existingAsset.quantity - investment.quantity;
+    return {
+      portfolio:
+        remainingQuantity <= Number.EPSILON
+          ? portfolio.filter((asset) => asset.ticker !== investment.ticker)
+          : portfolio.map((asset) =>
+              asset.ticker === investment.ticker
+                ? { ...asset, quantity: remainingQuantity }
+                : asset,
+            ),
+      error: null,
+    };
+  }
+
+  if (!existingAsset) {
+    return {
+      portfolio: [
+        ...portfolio,
+        {
+          ticker: investment.ticker,
+          name: "",
+          assetClass: investment.assetClass,
+          quantity: investment.quantity,
+          average: investment.unitPrice,
+          price: investment.unitPrice,
+        },
+      ],
+      error: null,
+    };
+  }
+
+  const totalQuantity = existingAsset.quantity + investment.quantity;
+  const weightedAverage =
+    (existingAsset.quantity * existingAsset.average +
+      investment.quantity * investment.unitPrice) /
+    totalQuantity;
+
+  return {
+    portfolio: portfolio.map((asset) =>
+      asset.ticker === investment.ticker
+        ? { ...asset, quantity: totalQuantity, average: weightedAverage }
+        : asset,
+    ),
+    error: null,
+  };
+}
+
+function recalculatePortfolio(movements: InvestmentMovement[]) {
+  let portfolio = initialAssets;
+  const chronologicalMovements = [...movements].sort((a, b) =>
+    a.createdAt.localeCompare(b.createdAt),
+  );
+
+  for (const movement of chronologicalMovements) {
+    const result = applyInvestmentToPortfolio(portfolio, movement);
+    if (result.error) {
+      return { portfolio, error: result.error };
+    }
+    portfolio = result.portfolio;
+  }
+
+  return { portfolio, error: null };
+}
+
+type LocalDataSnapshot = {
+  portfolio: PortfolioAsset[];
+  movements: InvestmentMovement[];
+  isStorageReady: boolean;
+  canPersist: boolean;
+  storageError: string | null;
+};
+
+const serverDataSnapshot: LocalDataSnapshot = {
+  portfolio: initialAssets,
+  movements: [],
+  isStorageReady: false,
+  canPersist: false,
+  storageError: null,
+};
+
+const localDataListeners = new Set<() => void>();
+let cachedStorageKey: string | null = null;
+let cachedLocalDataSnapshot: LocalDataSnapshot | null = null;
+const unavailableStorageKey = "aportei:storage-unavailable";
+
+function subscribeToLocalData(listener: () => void) {
+  localDataListeners.add(listener);
+  window.addEventListener("storage", listener);
+
+  return () => {
+    localDataListeners.delete(listener);
+    window.removeEventListener("storage", listener);
+  };
+}
+
+function notifyLocalDataChanged() {
+  cachedStorageKey = null;
+  for (const listener of localDataListeners) listener();
+}
+
+function getLocalDataSnapshot(): LocalDataSnapshot {
+  try {
+    const storedMovements = window.localStorage.getItem(MOVEMENTS_STORAGE_KEY);
+    const storedPortfolio = window.localStorage.getItem(PORTFOLIO_STORAGE_KEY);
+    const storageKey = JSON.stringify([storedMovements, storedPortfolio]);
+
+    if (storageKey === cachedStorageKey && cachedLocalDataSnapshot) {
+      return cachedLocalDataSnapshot;
+    }
+
+    let movements: InvestmentMovement[] = [];
+    let portfolio: PortfolioAsset[] | null = null;
+
+    if (storedMovements !== null) {
+      const parsedMovements: unknown = JSON.parse(storedMovements);
+      if (!Array.isArray(parsedMovements) || !parsedMovements.every(isInvestmentMovement)) {
+        throw new Error("O histórico salvo possui um formato inválido.");
+      }
+      movements = parsedMovements;
+    }
+
+    if (storedPortfolio !== null) {
+      const parsedPortfolio: unknown = JSON.parse(storedPortfolio);
+      if (!Array.isArray(parsedPortfolio) || !parsedPortfolio.every(isPortfolioAsset)) {
+        throw new Error("A carteira salva possui um formato inválido.");
+      }
+      portfolio = parsedPortfolio;
+    } else if (movements.length > 0) {
+      const recalculated = recalculatePortfolio(movements);
+      if (recalculated.error) {
+        throw new Error("Não foi possível reconstruir a carteira a partir do histórico.");
+      }
+      portfolio = recalculated.portfolio;
+    }
+
+    const snapshot: LocalDataSnapshot = {
+      portfolio: portfolio ?? initialAssets,
+      movements,
+      isStorageReady: true,
+      canPersist: !(storedPortfolio !== null && storedMovements === null),
+      storageError:
+        storedPortfolio !== null && storedMovements === null
+          ? "A carteira salva está sem o histórico de movimentações. Os dados foram mantidos e não serão alterados para proteger sua consistência."
+          : null,
+    };
+    cachedStorageKey = storageKey;
+    cachedLocalDataSnapshot = snapshot;
+    return snapshot;
+  } catch (error) {
+    console.error("Falha ao carregar os dados locais do APORTEI.", error);
+    if (cachedStorageKey === unavailableStorageKey && cachedLocalDataSnapshot) {
+      return cachedLocalDataSnapshot;
+    }
+
+    const snapshot: LocalDataSnapshot = {
+      portfolio: initialAssets,
+      movements: [],
+      isStorageReady: true,
+      canPersist: false,
+      storageError:
+        "Não foi possível carregar os dados locais. Os dados armazenados foram preservados e as alterações não serão gravadas.",
+    };
+    cachedStorageKey = unavailableStorageKey;
+    cachedLocalDataSnapshot = snapshot;
+    return snapshot;
+  }
+}
+
+function getServerDataSnapshot() {
+  return serverDataSnapshot;
+}
 
 const allocation = [
   { label: "Ações", value: "40%", color: "var(--green-600)", width: "40%" },
@@ -259,6 +557,284 @@ function SectionHeading({
   );
 }
 
+type InvestmentFormState = {
+  type: MovementType | "";
+  assetClass: AssetClass | "";
+  ticker: string;
+  date: string;
+  quantity: string;
+  unitPrice: string;
+  fees: string;
+  broker: string;
+};
+
+type InvestmentDetails = {
+  type: MovementType;
+  assetClass: AssetClass;
+  ticker: string;
+  date: string;
+  quantity: number;
+  unitPrice: number;
+  fees: number;
+  broker: string;
+};
+
+type InvestmentMovement = InvestmentDetails & {
+  id: string;
+  totalValue: number;
+  createdAt: string;
+};
+
+const MOVEMENTS_STORAGE_KEY = "aportei_movimentacoes";
+const PORTFOLIO_STORAGE_KEY = "aportei_carteira";
+
+function useModalDismiss(onClose: () => void) {
+  useEffect(() => {
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") onClose();
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [onClose]);
+}
+
+function InvestmentModal({
+  onClose,
+  onSubmit,
+}: {
+  onClose: () => void;
+  onSubmit: (investment: InvestmentDetails) => string | null;
+}) {
+  const [form, setForm] = useState<InvestmentFormState>({
+    type: "",
+    assetClass: "",
+    ticker: "",
+    date: getToday(),
+    quantity: "",
+    unitPrice: "",
+    fees: "0,00",
+    broker: "",
+  });
+  const [error, setError] = useState<string | null>(null);
+
+  useModalDismiss(onClose);
+
+  const quantity = parseNumericInput(form.quantity);
+  const unitPrice = parseNumericInput(form.unitPrice);
+  const fees = parseNumericInput(form.fees);
+  const subtotal =
+    Number.isFinite(quantity) && Number.isFinite(unitPrice)
+      ? quantity * unitPrice
+      : 0;
+  const total =
+    form.type === "venda"
+      ? subtotal - (Number.isFinite(fees) ? fees : 0)
+      : subtotal + (Number.isFinite(fees) ? fees : 0);
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError(null);
+
+    if (!form.type) return setError("Selecione o tipo de movimentação.");
+    if (!form.assetClass) return setError("Selecione a classe do ativo.");
+    const ticker = form.ticker.trim().toUpperCase();
+    if (!ticker) return setError("Informe o ativo ou ticker.");
+    if (!form.date) return setError("Informe a data da operação.");
+    if (!Number.isFinite(quantity) || quantity <= 0) {
+      return setError("A quantidade deve ser maior que zero.");
+    }
+    if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
+      return setError("O preço unitário deve ser maior que zero.");
+    }
+    if (!Number.isFinite(fees) || fees < 0) {
+      return setError("As taxas não podem ser negativas.");
+    }
+
+    const submitError = onSubmit({
+      type: form.type,
+      assetClass: form.assetClass,
+      ticker,
+      date: form.date,
+      quantity,
+      unitPrice,
+      fees,
+      broker: form.broker.trim(),
+    });
+
+    if (submitError) setError(submitError);
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <section
+        className="investment-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="investment-modal-title"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <header className="modal-header">
+          <div>
+            <span className="modal-kicker">MOVIMENTAÇÃO DA CARTEIRA</span>
+            <h2 id="investment-modal-title">Registrar investimento</h2>
+            <p>Preencha os dados da operação para atualizar sua carteira.</p>
+          </div>
+          <button className="modal-close" type="button" onClick={onClose} aria-label="Fechar modal">
+            <Icon name="close" size={19} />
+          </button>
+        </header>
+
+        <form className="investment-form" onSubmit={handleSubmit} noValidate>
+          <fieldset className="form-fieldset movement-fieldset">
+            <legend>Tipo de movimentação <span>*</span></legend>
+            <div className="movement-options">
+              <label className={`movement-option${form.type === "compra" ? " selected" : ""}`}>
+                <input
+                  type="radio"
+                  name="movement-type"
+                  value="compra"
+                  required
+                  checked={form.type === "compra"}
+                  onChange={() => setForm((current) => ({ ...current, type: "compra" }))}
+                />
+                <span className="movement-symbol">+</span>
+                <span>Compra</span>
+              </label>
+              <label className={`movement-option${form.type === "venda" ? " selected sale-selected" : ""}`}>
+                <input
+                  type="radio"
+                  name="movement-type"
+                  value="venda"
+                  required
+                  checked={form.type === "venda"}
+                  onChange={() => setForm((current) => ({ ...current, type: "venda" }))}
+                />
+                <span className="movement-symbol">−</span>
+                <span>Venda</span>
+              </label>
+            </div>
+          </fieldset>
+
+          <div className="form-grid">
+            <label className="form-field">
+              <span>Classe do ativo <b>*</b></span>
+              <select
+                required
+                value={form.assetClass}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  if (value === "" || isAssetClass(value)) {
+                    setForm((current) => ({ ...current, assetClass: value }));
+                  }
+                }}
+              >
+                <option value="">Selecione a classe</option>
+                <option value="Ação">Ação</option>
+                <option value="FII">FII</option>
+                <option value="ETF">ETF</option>
+                <option value="Renda Fixa">Renda Fixa</option>
+              </select>
+            </label>
+            <label className="form-field">
+              <span>Ativo / ticker <b>*</b></span>
+              <input
+                type="text"
+                required
+                autoFocus
+                autoCapitalize="characters"
+                autoComplete="off"
+                placeholder="Ex.: PETR4, BBAS3, HGLG11"
+                value={form.ticker}
+                onChange={(event) => setForm((current) => ({ ...current, ticker: event.target.value }))}
+              />
+            </label>
+            <label className="form-field">
+              <span>Data da operação <b>*</b></span>
+              <input
+                type="date"
+                required
+                value={form.date}
+                onChange={(event) => setForm((current) => ({ ...current, date: event.target.value }))}
+              />
+            </label>
+            <label className="form-field">
+              <span>Quantidade <b>*</b></span>
+              <input
+                type="text"
+                inputMode="decimal"
+                required
+                placeholder="Ex.: 10 ou 1,5"
+                value={form.quantity}
+                onChange={(event) => setForm((current) => ({ ...current, quantity: event.target.value }))}
+              />
+            </label>
+            <label className="form-field">
+              <span>Preço unitário <b>*</b></span>
+              <span className="money-input">
+                <span>R$</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  required
+                  placeholder="0,00"
+                  value={form.unitPrice}
+                  onChange={(event) => setForm((current) => ({ ...current, unitPrice: event.target.value }))}
+                />
+              </span>
+            </label>
+            <label className="form-field">
+              <span>Taxas</span>
+              <span className="money-input">
+                <span>R$</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  placeholder="0,00"
+                  value={form.fees}
+                  onChange={(event) => setForm((current) => ({ ...current, fees: event.target.value }))}
+                />
+              </span>
+            </label>
+            <label className="form-field broker-field">
+              <span>Corretora <small>Opcional</small></span>
+              <input
+                type="text"
+                placeholder="Nome da corretora"
+                value={form.broker}
+                onChange={(event) => setForm((current) => ({ ...current, broker: event.target.value }))}
+              />
+            </label>
+          </div>
+
+          {error && <p className="form-error" role="alert">{error}</p>}
+
+          <div className="total-highlight" aria-live="polite">
+            <div>
+              <span>Valor total da operação</span>
+              <small>{form.type === "venda" ? "Valor bruto menos taxas" : "Valor bruto mais taxas"}</small>
+            </div>
+            <strong>{formatCurrency(total)}</strong>
+          </div>
+
+          <footer className="modal-actions">
+            <button className="secondary-button" type="button" onClick={onClose}>Cancelar</button>
+            <button className="primary-button modal-submit" type="submit">
+              <Icon name="plus" size={17} /> Registrar investimento
+            </button>
+          </footer>
+        </form>
+      </section>
+    </div>
+  );
+}
+
 function EvolutionChart() {
   const points =
     "0,174 40,164 80,168 120,143 160,151 200,126 240,134 280,110 320,116 360,91 400,102 440,72 480,80 520,54 560,63 600,40 640,46 680,22";
@@ -318,14 +894,28 @@ function AllocationCard() {
   );
 }
 
-function PortfolioTable() {
+function PortfolioTable({
+  assets,
+  movementsCount,
+  onShowMovements,
+}: {
+  assets: PortfolioAsset[];
+  movementsCount: number;
+  onShowMovements: () => void;
+}) {
   return (
     <section className="panel portfolio-panel" id="portfolio" aria-labelledby="portfolio-title">
       <SectionHeading
         id="portfolio-title"
         title="Minha carteira"
         description="Acompanhe o desempenho dos seus ativos"
-        action={<a className="text-link portfolio-link" href="#assets">Ver carteira completa <Icon name="arrow" size={15} /></a>}
+        action={
+          <button className="text-link movement-trigger" type="button" onClick={onShowMovements}>
+            Ver movimentações
+            {movementsCount > 0 && <span className="movement-count">{movementsCount}</span>}
+            <Icon name="arrow" size={15} />
+          </button>
+        }
       />
       <div className="table-scroll">
         <table>
@@ -340,26 +930,167 @@ function PortfolioTable() {
             </tr>
           </thead>
           <tbody>
-            {assets.map((asset, index) => (
+            {assets.map((asset, index) => {
+              const performance = ((asset.price - asset.average) / asset.average) * 100;
+              const formattedPerformance = `${performance >= 0 ? "+" : ""}${performance.toFixed(2).replace(".", ",")}%`;
+
+              return (
               <tr key={asset.ticker}>
                 <td>
                   <div className="asset-name">
                     <span className={`asset-logo asset-logo-${index}`}>{asset.ticker.slice(0, 1)}</span>
-                    <span><strong>{asset.ticker}</strong><small>{asset.name}</small></span>
+                    <span><strong>{asset.ticker}</strong><small>{asset.name || asset.assetClass}</small></span>
                   </div>
                 </td>
-                <td>{asset.quantity}</td>
-                <td>{asset.average}</td>
-                <td>{asset.price}</td>
-                <td><span className="positive-return">{asset.return}</span></td>
-                <td className="align-right value-cell">{asset.value}</td>
+                <td>{formatQuantity(asset.quantity)}</td>
+                <td>{formatCurrency(asset.average)}</td>
+                <td>{formatCurrency(asset.price)}</td>
+                <td>
+                  <span className={performance >= 0 ? "positive-return" : "negative-return"}>
+                    {formattedPerformance}
+                  </span>
+                </td>
+                <td className="align-right value-cell">{formatCurrency(asset.quantity * asset.price)}</td>
               </tr>
-            ))}
+              );
+            })}
           </tbody>
         </table>
       </div>
-      <a className="text-link table-mobile-link" href="#assets">Ver carteira completa <Icon name="arrow" size={15} /></a>
+      <button className="text-link table-mobile-link" type="button" onClick={onShowMovements}>
+        Ver movimentações
+        {movementsCount > 0 && <span className="movement-count">{movementsCount}</span>}
+        <Icon name="arrow" size={15} />
+      </button>
     </section>
+  );
+}
+
+function MovementHistoryModal({
+  movements,
+  onClose,
+  onDelete,
+}: {
+  movements: InvestmentMovement[];
+  onClose: () => void;
+  onDelete: (movementId: string) => string | null;
+}) {
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useModalDismiss(onClose);
+  const newestFirst = [...movements].sort((a, b) =>
+    b.createdAt.localeCompare(a.createdAt),
+  );
+
+  function confirmDelete(movementId: string) {
+    const deleteError = onDelete(movementId);
+    if (deleteError) {
+      setError(deleteError);
+      setConfirmingId(null);
+      return;
+    }
+
+    setError(null);
+    setConfirmingId(null);
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <section
+        className="investment-modal movements-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="movement-history-title"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <header className="modal-header">
+          <div>
+            <span className="modal-kicker">HISTÓRICO DA CARTEIRA</span>
+            <h2 id="movement-history-title">Movimentações</h2>
+            <p>Suas operações registradas, da mais recente para a mais antiga.</p>
+          </div>
+          <button className="modal-close" type="button" onClick={onClose} aria-label="Fechar histórico">
+            <Icon name="close" size={19} />
+          </button>
+        </header>
+
+        {error && <p className="form-error history-error" role="alert">{error}</p>}
+
+        {newestFirst.length === 0 ? (
+          <div className="history-empty">
+            <span className="history-empty-icon"><Icon name="calendar" size={20} /></span>
+            <strong>Nenhuma movimentação por enquanto</strong>
+            <p>As operações registradas aparecerão aqui.</p>
+          </div>
+        ) : (
+          <div className="history-table-scroll">
+            <table className="history-table">
+              <thead>
+                <tr>
+                  <th>Data</th>
+                  <th>Movimentação</th>
+                  <th>Ativo</th>
+                  <th>Quantidade</th>
+                  <th>Preço unitário</th>
+                  <th>Taxas</th>
+                  <th className="align-right">Valor total</th>
+                  <th><span className="sr-only">Ações</span></th>
+                </tr>
+              </thead>
+              <tbody>
+                {newestFirst.map((movement) => (
+                  <Fragment key={movement.id}>
+                    <tr key={movement.id}>
+                      <td>{new Date(`${movement.date}T00:00:00`).toLocaleDateString("pt-BR")}</td>
+                      <td>
+                        <span className={`movement-badge ${movement.type}`}>
+                          {movement.type === "compra" ? "Compra" : "Venda"}
+                        </span>
+                      </td>
+                      <td className="history-ticker">{movement.ticker}</td>
+                      <td>{formatQuantity(movement.quantity)}</td>
+                      <td>{formatCurrency(movement.unitPrice)}</td>
+                      <td>{formatCurrency(movement.fees)}</td>
+                      <td className="align-right value-cell">{formatCurrency(movement.totalValue)}</td>
+                      <td className="history-action-cell">
+                        <button
+                          className="delete-movement-button"
+                          type="button"
+                          aria-label={`Excluir movimentação de ${movement.ticker}`}
+                          onClick={() => {
+                            setError(null);
+                            setConfirmingId(movement.id);
+                          }}
+                        >
+                          Excluir
+                        </button>
+                      </td>
+                    </tr>
+                    {confirmingId === movement.id && (
+                      <tr className="confirmation-row" key={`${movement.id}-confirmation`}>
+                        <td colSpan={8}>
+                          <div className="delete-confirmation" role="alert">
+                            <span>Excluir esta movimentação? A carteira será recalculada com o histórico restante.</span>
+                            <div>
+                              <button type="button" className="secondary-button" onClick={() => setConfirmingId(null)}>
+                                Manter
+                              </button>
+                              <button type="button" className="danger-button" onClick={() => confirmDelete(movement.id)}>
+                                Confirmar exclusão
+                              </button>
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
   );
 }
 
@@ -387,7 +1118,151 @@ function NextContributionCard() {
   );
 }
 
+function SuccessToast({
+  investment,
+  onClose,
+}: {
+  investment: InvestmentDetails;
+  onClose: () => void;
+}) {
+  const movementLabel = investment.type === "compra" ? "Compra" : "Venda";
+
+  return (
+    <div className="success-toast" role="status" aria-live="polite">
+      <span className="toast-check"><Icon name="check" size={17} /></span>
+      <span className="toast-copy">
+        <strong>Investimento registrado com sucesso!</strong>
+        <small>{movementLabel} · {formatQuantity(investment.quantity)} {investment.ticker}</small>
+      </span>
+      <button type="button" className="toast-close" aria-label="Fechar notificação" onClick={onClose}>
+        <Icon name="close" size={16} />
+      </button>
+    </div>
+  );
+}
+
 export function Dashboard() {
+  const localData = useSyncExternalStore(
+    subscribeToLocalData,
+    getLocalDataSnapshot,
+    getServerDataSnapshot,
+  );
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [storageSaveError, setStorageSaveError] = useState<string | null>(null);
+  const [toast, setToast] = useState<InvestmentDetails | null>(null);
+
+  const closeModal = useCallback(() => setIsModalOpen(false), []);
+  const closeHistory = useCallback(() => setIsHistoryOpen(false), []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timeout = window.setTimeout(() => setToast(null), 4500);
+    return () => window.clearTimeout(timeout);
+  }, [toast]);
+
+  function persistLocalData(
+    nextMovements: InvestmentMovement[],
+    nextPortfolio: PortfolioAsset[],
+  ): string | null {
+    if (!localData.isStorageReady) return "Aguarde o carregamento dos dados da carteira.";
+    if (!localData.canPersist) {
+      return localData.storageError ?? "O armazenamento local está indisponível neste navegador.";
+    }
+
+    let previousMovements: string | null = null;
+    let previousPortfolio: string | null = null;
+    let previousValuesLoaded = false;
+
+    try {
+      previousMovements = window.localStorage.getItem(MOVEMENTS_STORAGE_KEY);
+      previousPortfolio = window.localStorage.getItem(PORTFOLIO_STORAGE_KEY);
+      previousValuesLoaded = true;
+      window.localStorage.setItem(MOVEMENTS_STORAGE_KEY, JSON.stringify(nextMovements));
+      window.localStorage.setItem(PORTFOLIO_STORAGE_KEY, JSON.stringify(nextPortfolio));
+      notifyLocalDataChanged();
+      return null;
+    } catch (error) {
+      if (previousValuesLoaded) {
+        try {
+          if (previousMovements === null) {
+            window.localStorage.removeItem(MOVEMENTS_STORAGE_KEY);
+          } else {
+            window.localStorage.setItem(MOVEMENTS_STORAGE_KEY, previousMovements);
+          }
+          if (previousPortfolio === null) {
+            window.localStorage.removeItem(PORTFOLIO_STORAGE_KEY);
+          } else {
+            window.localStorage.setItem(PORTFOLIO_STORAGE_KEY, previousPortfolio);
+          }
+        } catch (rollbackError) {
+          console.error("Falha ao restaurar os dados locais após erro de gravação.", rollbackError);
+        }
+      }
+
+      console.error("Falha ao salvar os dados locais do APORTEI.", error);
+      return "Não foi possível salvar. Verifique o espaço disponível no navegador e tente novamente.";
+    }
+  }
+
+  function registerInvestment(investment: InvestmentDetails) {
+    const portfolioUpdate = applyInvestmentToPortfolio(localData.portfolio, investment);
+    if (portfolioUpdate.error) return portfolioUpdate.error;
+
+    const grossValue = investment.quantity * investment.unitPrice;
+    const movement: InvestmentMovement = {
+      ...investment,
+      id:
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      totalValue:
+        investment.type === "compra"
+          ? grossValue + investment.fees
+          : grossValue - investment.fees,
+      createdAt: new Date().toISOString(),
+    };
+    const nextMovements = [...localData.movements, movement];
+
+    const persistError = persistLocalData(nextMovements, portfolioUpdate.portfolio);
+    if (persistError) {
+      setStorageSaveError(persistError);
+      return persistError;
+    }
+
+    setStorageSaveError(null);
+    setToast(investment);
+    closeModal();
+    return null;
+  }
+
+  function deleteMovement(movementId: string) {
+    if (!localData.canPersist) {
+      return localData.storageError ?? "O armazenamento local está indisponível neste navegador.";
+    }
+
+    const nextMovements = localData.movements.filter((movement) => movement.id !== movementId);
+    if (nextMovements.length === localData.movements.length) {
+      return "Esta movimentação não foi encontrada no histórico.";
+    }
+
+    const recalculated = recalculatePortfolio(nextMovements);
+    if (recalculated.error) {
+      return `Não é possível excluir esta movimentação sem deixar o histórico inconsistente. ${recalculated.error}`;
+    }
+
+    const persistError = persistLocalData(nextMovements, recalculated.portfolio);
+    if (persistError) {
+      setStorageSaveError(persistError);
+      return persistError;
+    }
+
+    setStorageSaveError(null);
+    return null;
+  }
+
+  const visibleStorageError = storageSaveError ?? localData.storageError;
+
   return (
     <div className="app-shell">
       <Sidebar />
@@ -414,7 +1289,13 @@ export function Dashboard() {
               <h1>Olá, Silas <span>✦</span></h1>
               <p className="welcome-subtitle">Aqui está o resumo da sua carteira</p>
             </div>
-            <button className="primary-button"><Icon name="plus" size={18} /> Registrar investimento</button>
+            <button
+              className="primary-button"
+              onClick={() => setIsModalOpen(true)}
+              disabled={!localData.isStorageReady}
+            >
+              <Icon name="plus" size={18} /> Registrar investimento
+            </button>
           </section>
 
           <section className="metrics-grid" aria-label="Resumo da carteira">
@@ -439,11 +1320,29 @@ export function Dashboard() {
             <AllocationCard />
           </div>
 
-          <PortfolioTable />
+          <PortfolioTable
+            assets={localData.portfolio}
+            movementsCount={localData.movements.length}
+            onShowMovements={() => setIsHistoryOpen(true)}
+          />
           <NextContributionCard />
           <footer className="dashboard-footer">Seus dados são privados e estão sempre sob seu controle. <span>APORTEI <b>·</b> 2026</span></footer>
         </div>
       </main>
+      {isModalOpen && <InvestmentModal onClose={closeModal} onSubmit={registerInvestment} />}
+      {isHistoryOpen && (
+        <MovementHistoryModal
+          movements={localData.movements}
+          onClose={closeHistory}
+          onDelete={deleteMovement}
+        />
+      )}
+      {toast && <SuccessToast investment={toast} onClose={() => setToast(null)} />}
+      {visibleStorageError && (
+        <div className="storage-warning" role="alert">
+          <span>{visibleStorageError}</span>
+        </div>
+      )}
     </div>
   );
 }
