@@ -148,7 +148,7 @@ function Icon({
 }
 
 const navigation: { label: string; icon: IconName; href: string }[] = [
-  { label: "Visão Geral", icon: "overview", href: "/" },
+  { label: "Visão Geral", icon: "overview", href: "/dashboard" },
   { label: "Minha Carteira", icon: "wallet", href: "/carteira" },
   { label: "Ativos", icon: "assets", href: "#assets" },
   { label: "Proventos", icon: "income", href: "#income" },
@@ -695,7 +695,7 @@ const allocation = [
 
 function Brand() {
   return (
-    <Link className="brand" href="/" aria-label="APORTEI, início">
+    <Link className="brand" href="/dashboard" aria-label="APORTEI, início">
       <span className="brand-mark" aria-hidden="true">
         <span />
         <span />
@@ -5138,7 +5138,7 @@ export function Dashboard({
             ? "/carteira"
             : view === "planner"
               ? "/planejar-aporte"
-              : "/"
+              : "/dashboard"
         }
       />
       <main
@@ -5147,7 +5147,7 @@ export function Dashboard({
       >
         <header className="topbar">
           <div className="breadcrumb">
-            <Link href="/">Início</Link>
+            <Link href="/dashboard">Início</Link>
             <Icon name="chevron" size={14} />
             <strong>
               {view === "portfolio"

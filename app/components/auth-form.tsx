@@ -66,7 +66,7 @@ export function AuthForm({ mode }: AuthFormProps) {
         if (error) throw error;
 
         if (active && data.session) {
-          router.replace("/");
+          router.replace("/dashboard");
           return;
         }
       } catch (error) {
@@ -128,7 +128,7 @@ export function AuthForm({ mode }: AuthFormProps) {
         if (error) throw error;
 
         if (data.session) {
-          router.replace("/");
+          router.replace("/dashboard");
           return;
         }
 
@@ -143,7 +143,7 @@ export function AuthForm({ mode }: AuthFormProps) {
         password,
       });
       if (error) throw error;
-      router.replace("/");
+      router.replace("/dashboard");
     } catch (error) {
       setErrorMessage(
         error instanceof Error && error.message.startsWith("Configure ")
