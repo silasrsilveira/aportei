@@ -5,7 +5,6 @@ import {
   useCallback,
   useEffect,
   useState,
-  useSyncExternalStore,
   type FormEvent,
   type ReactNode,
 } from "react";
@@ -142,7 +141,7 @@ type PortfolioAsset = {
   assetClass: AssetClass;
   quantity: number;
   average: number;
-  price: number;
+  price: number | null;
 };
 
 const initialAssets: PortfolioAsset[] = [
@@ -189,54 +188,88 @@ function isAssetClass(value: unknown): value is AssetClass {
   return value === "Ação" || value === "FII" || value === "ETF" || value === "Renda Fixa";
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+type DatabaseAssetClass = "acao" | "fii" | "etf" | "renda_fixa";
+
+type SupabaseMovementRow = {
+  id: string;
+  user_id: string;
+  carteira_id: string;
+  tipo: MovementType;
+  classe: DatabaseAssetClass;
+  ticker: string;
+  data_operacao: string;
+  quantidade: number | string;
+  preco_unitario: number | string;
+  taxas: number | string;
+  corretora: string | null;
+  created_at: string;
+};
+
+const databaseAssetClassByUi: Record<AssetClass, DatabaseAssetClass> = {
+  "Ação": "acao",
+  FII: "fii",
+  ETF: "etf",
+  "Renda Fixa": "renda_fixa",
+};
+
+function mapDatabaseAssetClass(value: DatabaseAssetClass): AssetClass {
+  switch (value) {
+    case "acao":
+      return "Ação";
+    case "fii":
+      return "FII";
+    case "etf":
+      return "ETF";
+    case "renda_fixa":
+      return "Renda Fixa";
+  }
 }
 
-function isPortfolioAsset(value: unknown): value is PortfolioAsset {
-  return (
-    isRecord(value) &&
-    typeof value.ticker === "string" &&
-    typeof value.name === "string" &&
-    isAssetClass(value.assetClass) &&
-    typeof value.quantity === "number" &&
-    Number.isFinite(value.quantity) &&
-    value.quantity > 0 &&
-    typeof value.average === "number" &&
-    Number.isFinite(value.average) &&
-    value.average > 0 &&
-    typeof value.price === "number" &&
-    Number.isFinite(value.price) &&
-    value.price > 0
-  );
+function mapDatabaseMovement(row: SupabaseMovementRow): InvestmentMovement {
+  const quantity = Number(row.quantidade);
+  const unitPrice = Number(row.preco_unitario);
+  const fees = Number(row.taxas);
+
+  if (
+    !Number.isFinite(quantity) ||
+    !Number.isFinite(unitPrice) ||
+    !Number.isFinite(fees)
+  ) {
+    throw new Error("Os dados de movimentação retornados são inválidos.");
+  }
+
+  const grossValue = quantity * unitPrice;
+  return {
+    id: row.id,
+    type: row.tipo,
+    assetClass: mapDatabaseAssetClass(row.classe),
+    ticker: row.ticker,
+    date: row.data_operacao,
+    quantity,
+    unitPrice,
+    fees,
+    broker: row.corretora ?? "",
+    totalValue: row.tipo === "compra" ? grossValue + fees : grossValue - fees,
+    createdAt: row.created_at,
+  };
 }
 
-function isInvestmentMovement(value: unknown): value is InvestmentMovement {
-  return (
-    isRecord(value) &&
-    typeof value.id === "string" &&
-    value.id.length > 0 &&
-    (value.type === "compra" || value.type === "venda") &&
-    isAssetClass(value.assetClass) &&
-    typeof value.ticker === "string" &&
-    value.ticker.length > 0 &&
-    typeof value.date === "string" &&
-    !Number.isNaN(Date.parse(value.date)) &&
-    typeof value.quantity === "number" &&
-    Number.isFinite(value.quantity) &&
-    value.quantity > 0 &&
-    typeof value.unitPrice === "number" &&
-    Number.isFinite(value.unitPrice) &&
-    value.unitPrice > 0 &&
-    typeof value.fees === "number" &&
-    Number.isFinite(value.fees) &&
-    value.fees >= 0 &&
-    typeof value.broker === "string" &&
-    typeof value.totalValue === "number" &&
-    Number.isFinite(value.totalValue) &&
-    typeof value.createdAt === "string" &&
-    !Number.isNaN(Date.parse(value.createdAt))
-  );
+async function fetchMovements(
+  userId: string,
+  walletId: string,
+): Promise<InvestmentMovement[]> {
+  const { data, error } = await getSupabaseClient()
+    .from("movimentacoes")
+    .select(
+      "id,user_id,carteira_id,tipo,classe,ticker,data_operacao,quantidade,preco_unitario,taxas,corretora,created_at",
+    )
+    .eq("user_id", userId)
+    .eq("carteira_id", walletId)
+    .order("data_operacao", { ascending: true })
+    .order("created_at", { ascending: true });
+
+  if (error) throw error;
+  return (data as SupabaseMovementRow[]).map(mapDatabaseMovement);
 }
 
 function applyInvestmentToPortfolio(
@@ -278,7 +311,7 @@ function applyInvestmentToPortfolio(
           assetClass: investment.assetClass,
           quantity: investment.quantity,
           average: investment.unitPrice,
-          price: investment.unitPrice,
+          price: null,
         },
       ],
       error: null,
@@ -302,9 +335,9 @@ function applyInvestmentToPortfolio(
 }
 
 function recalculatePortfolio(movements: InvestmentMovement[]) {
-  let portfolio = initialAssets;
+  let portfolio: PortfolioAsset[] = [];
   const chronologicalMovements = [...movements].sort((a, b) =>
-    a.createdAt.localeCompare(b.createdAt),
+    a.date.localeCompare(b.date) || a.createdAt.localeCompare(b.createdAt),
   );
 
   for (const movement of chronologicalMovements) {
@@ -316,114 +349,6 @@ function recalculatePortfolio(movements: InvestmentMovement[]) {
   }
 
   return { portfolio, error: null };
-}
-
-type LocalDataSnapshot = {
-  portfolio: PortfolioAsset[];
-  movements: InvestmentMovement[];
-  isStorageReady: boolean;
-  canPersist: boolean;
-  storageError: string | null;
-};
-
-const serverDataSnapshot: LocalDataSnapshot = {
-  portfolio: initialAssets,
-  movements: [],
-  isStorageReady: false,
-  canPersist: false,
-  storageError: null,
-};
-
-const localDataListeners = new Set<() => void>();
-let cachedStorageKey: string | null = null;
-let cachedLocalDataSnapshot: LocalDataSnapshot | null = null;
-const unavailableStorageKey = "aportei:storage-unavailable";
-
-function subscribeToLocalData(listener: () => void) {
-  localDataListeners.add(listener);
-  window.addEventListener("storage", listener);
-
-  return () => {
-    localDataListeners.delete(listener);
-    window.removeEventListener("storage", listener);
-  };
-}
-
-function notifyLocalDataChanged() {
-  cachedStorageKey = null;
-  for (const listener of localDataListeners) listener();
-}
-
-function getLocalDataSnapshot(): LocalDataSnapshot {
-  try {
-    const storedMovements = window.localStorage.getItem(MOVEMENTS_STORAGE_KEY);
-    const storedPortfolio = window.localStorage.getItem(PORTFOLIO_STORAGE_KEY);
-    const storageKey = JSON.stringify([storedMovements, storedPortfolio]);
-
-    if (storageKey === cachedStorageKey && cachedLocalDataSnapshot) {
-      return cachedLocalDataSnapshot;
-    }
-
-    let movements: InvestmentMovement[] = [];
-    let portfolio: PortfolioAsset[] | null = null;
-
-    if (storedMovements !== null) {
-      const parsedMovements: unknown = JSON.parse(storedMovements);
-      if (!Array.isArray(parsedMovements) || !parsedMovements.every(isInvestmentMovement)) {
-        throw new Error("O histórico salvo possui um formato inválido.");
-      }
-      movements = parsedMovements;
-    }
-
-    if (storedPortfolio !== null) {
-      const parsedPortfolio: unknown = JSON.parse(storedPortfolio);
-      if (!Array.isArray(parsedPortfolio) || !parsedPortfolio.every(isPortfolioAsset)) {
-        throw new Error("A carteira salva possui um formato inválido.");
-      }
-      portfolio = parsedPortfolio;
-    } else if (movements.length > 0) {
-      const recalculated = recalculatePortfolio(movements);
-      if (recalculated.error) {
-        throw new Error("Não foi possível reconstruir a carteira a partir do histórico.");
-      }
-      portfolio = recalculated.portfolio;
-    }
-
-    const snapshot: LocalDataSnapshot = {
-      portfolio: portfolio ?? initialAssets,
-      movements,
-      isStorageReady: true,
-      canPersist: !(storedPortfolio !== null && storedMovements === null),
-      storageError:
-        storedPortfolio !== null && storedMovements === null
-          ? "A carteira salva está sem o histórico de movimentações. Os dados foram mantidos e não serão alterados para proteger sua consistência."
-          : null,
-    };
-    cachedStorageKey = storageKey;
-    cachedLocalDataSnapshot = snapshot;
-    return snapshot;
-  } catch (error) {
-    console.error("Falha ao carregar os dados locais do APORTEI.", error);
-    if (cachedStorageKey === unavailableStorageKey && cachedLocalDataSnapshot) {
-      return cachedLocalDataSnapshot;
-    }
-
-    const snapshot: LocalDataSnapshot = {
-      portfolio: initialAssets,
-      movements: [],
-      isStorageReady: true,
-      canPersist: false,
-      storageError:
-        "Não foi possível carregar os dados locais. Os dados armazenados foram preservados e as alterações não serão gravadas.",
-    };
-    cachedStorageKey = unavailableStorageKey;
-    cachedLocalDataSnapshot = snapshot;
-    return snapshot;
-  }
-}
-
-function getServerDataSnapshot() {
-  return serverDataSnapshot;
 }
 
 const allocation = [
@@ -593,9 +518,6 @@ type InvestmentMovement = InvestmentDetails & {
   createdAt: string;
 };
 
-const MOVEMENTS_STORAGE_KEY = "aportei_movimentacoes";
-const PORTFOLIO_STORAGE_KEY = "aportei_carteira";
-
 function useModalDismiss(onClose: () => void) {
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
@@ -618,7 +540,7 @@ function InvestmentModal({
   onSubmit,
 }: {
   onClose: () => void;
-  onSubmit: (investment: InvestmentDetails) => string | null;
+  onSubmit: (investment: InvestmentDetails) => Promise<string | null>;
 }) {
   const [form, setForm] = useState<InvestmentFormState>({
     type: "",
@@ -631,6 +553,7 @@ function InvestmentModal({
     broker: "",
   });
   const [error, setError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   useModalDismiss(onClose);
 
@@ -646,8 +569,9 @@ function InvestmentModal({
       ? subtotal - (Number.isFinite(fees) ? fees : 0)
       : subtotal + (Number.isFinite(fees) ? fees : 0);
 
-  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (isSubmitting) return;
     setError(null);
 
     if (!form.type) return setError("Selecione o tipo de movimentação.");
@@ -665,18 +589,22 @@ function InvestmentModal({
       return setError("As taxas não podem ser negativas.");
     }
 
-    const submitError = onSubmit({
-      type: form.type,
-      assetClass: form.assetClass,
-      ticker,
-      date: form.date,
-      quantity,
-      unitPrice,
-      fees,
-      broker: form.broker.trim(),
-    });
-
-    if (submitError) setError(submitError);
+    setIsSubmitting(true);
+    try {
+      const submitError = await onSubmit({
+        type: form.type,
+        assetClass: form.assetClass,
+        ticker,
+        date: form.date,
+        quantity,
+        unitPrice,
+        fees,
+        broker: form.broker.trim(),
+      });
+      if (submitError) setError(submitError);
+    } finally {
+      setIsSubmitting(false);
+    }
   }
 
   return (
@@ -694,7 +622,7 @@ function InvestmentModal({
             <h2 id="investment-modal-title">Registrar investimento</h2>
             <p>Preencha os dados da operação para atualizar sua carteira.</p>
           </div>
-          <button className="modal-close" type="button" onClick={onClose} aria-label="Fechar modal">
+          <button className="modal-close" type="button" onClick={onClose} aria-label="Fechar modal" disabled={isSubmitting}>
             <Icon name="close" size={19} />
           </button>
         </header>
@@ -832,9 +760,9 @@ function InvestmentModal({
           </div>
 
           <footer className="modal-actions">
-            <button className="secondary-button" type="button" onClick={onClose}>Cancelar</button>
-            <button className="primary-button modal-submit" type="submit">
-              <Icon name="plus" size={17} /> Registrar investimento
+            <button className="secondary-button" type="button" onClick={onClose} disabled={isSubmitting}>Cancelar</button>
+            <button className="primary-button modal-submit" type="submit" disabled={isSubmitting}>
+              <Icon name="plus" size={17} /> {isSubmitting ? "Salvando..." : "Registrar investimento"}
             </button>
           </footer>
         </form>
@@ -871,7 +799,22 @@ function EvolutionChart() {
   );
 }
 
-function AllocationCard() {
+function AllocationCard({ isDemonstration }: { isDemonstration: boolean }) {
+  if (!isDemonstration) {
+    return (
+      <section className="panel allocation-panel" aria-labelledby="allocation-title">
+        <SectionHeading
+          id="allocation-title"
+          title="Alocação da carteira"
+          description="Distribuição por classe de ativo"
+        />
+        <p className="portfolio-unavailable">
+          A composição será exibida quando os dados da carteira estiverem disponíveis.
+        </p>
+      </section>
+    );
+  }
+
   return (
     <section className="panel allocation-panel" aria-labelledby="allocation-title">
       <SectionHeading
@@ -939,8 +882,14 @@ function PortfolioTable({
           </thead>
           <tbody>
             {assets.map((asset, index) => {
-              const performance = ((asset.price - asset.average) / asset.average) * 100;
-              const formattedPerformance = `${performance >= 0 ? "+" : ""}${performance.toFixed(2).replace(".", ",")}%`;
+              const performance =
+                asset.price === null
+                  ? null
+                  : ((asset.price - asset.average) / asset.average) * 100;
+              const formattedPerformance =
+                performance === null
+                  ? "—"
+                  : `${performance >= 0 ? "+" : ""}${performance.toFixed(2).replace(".", ",")}%`;
 
               return (
               <tr key={asset.ticker}>
@@ -952,13 +901,15 @@ function PortfolioTable({
                 </td>
                 <td>{formatQuantity(asset.quantity)}</td>
                 <td>{formatCurrency(asset.average)}</td>
-                <td>{formatCurrency(asset.price)}</td>
+                <td>{asset.price === null ? "—" : formatCurrency(asset.price)}</td>
                 <td>
-                  <span className={performance >= 0 ? "positive-return" : "negative-return"}>
+                  <span className={performance === null ? "" : performance >= 0 ? "positive-return" : "negative-return"}>
                     {formattedPerformance}
                   </span>
                 </td>
-                <td className="align-right value-cell">{formatCurrency(asset.quantity * asset.price)}</td>
+                <td className="align-right value-cell">
+                  {asset.price === null ? "—" : formatCurrency(asset.quantity * asset.price)}
+                </td>
               </tr>
               );
             })}
@@ -981,25 +932,30 @@ function MovementHistoryModal({
 }: {
   movements: InvestmentMovement[];
   onClose: () => void;
-  onDelete: (movementId: string) => string | null;
+  onDelete: (movementId: string) => Promise<string | null>;
 }) {
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   useModalDismiss(onClose);
   const newestFirst = [...movements].sort((a, b) =>
-    b.createdAt.localeCompare(a.createdAt),
+    b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt),
   );
 
-  function confirmDelete(movementId: string) {
-    const deleteError = onDelete(movementId);
-    if (deleteError) {
-      setError(deleteError);
-      setConfirmingId(null);
-      return;
-    }
+  async function confirmDelete(movementId: string) {
+    setDeletingId(movementId);
+    try {
+      const deleteError = await onDelete(movementId);
+      if (deleteError) {
+        setError(deleteError);
+        return;
+      }
 
-    setError(null);
-    setConfirmingId(null);
+      setError(null);
+      setConfirmingId(null);
+    } finally {
+      setDeletingId(null);
+    }
   }
 
   return (
@@ -1080,11 +1036,11 @@ function MovementHistoryModal({
                           <div className="delete-confirmation" role="alert">
                             <span>Excluir esta movimentação? A carteira será recalculada com o histórico restante.</span>
                             <div>
-                              <button type="button" className="secondary-button" onClick={() => setConfirmingId(null)}>
+                              <button type="button" className="secondary-button" disabled={deletingId === movement.id} onClick={() => setConfirmingId(null)}>
                                 Manter
                               </button>
-                              <button type="button" className="danger-button" onClick={() => confirmDelete(movement.id)}>
-                                Confirmar exclusão
+                              <button type="button" className="danger-button" disabled={deletingId === movement.id} onClick={() => void confirmDelete(movement.id)}>
+                                {deletingId === movement.id ? "Excluindo..." : "Confirmar exclusão"}
                               </button>
                             </div>
                           </div>
@@ -1102,7 +1058,7 @@ function MovementHistoryModal({
   );
 }
 
-function NextContributionCard() {
+function NextContributionCard({ isDemonstration }: { isDemonstration: boolean }) {
   return (
     <section className="contribution-card" id="planning">
       <div className="contribution-decoration decoration-one" />
@@ -1110,8 +1066,18 @@ function NextContributionCard() {
       <div className="contribution-copy">
         <span className="eyebrow"><span className="sparkle">✳</span> ORGANIZE SEU FUTURO</span>
         <h2>Seu próximo aporte</h2>
-        <p>Você tem <strong>R$ 1.500 disponíveis</strong> para investir?</p>
-        <span className="contribution-detail">Veja quais partes da sua carteira estão abaixo das metas definidas por você.</span>
+        <p>
+          {isDemonstration ? (
+            <>Você tem <strong>R$ 1.500 disponíveis</strong> para investir?</>
+          ) : (
+            <>Planeje seus próximos aportes com base na sua carteira.</>
+          )}
+        </p>
+        <span className="contribution-detail">
+          {isDemonstration
+            ? "Veja quais partes da sua carteira estão abaixo das metas definidas por você."
+            : "As cotações e metas serão disponibilizadas em uma próxima etapa."}
+        </span>
         <a className="contribution-button" href="#goals">Planejar meu aporte <Icon name="arrow" size={16} /></a>
       </div>
       <div className="contribution-art" aria-hidden="true">
@@ -1159,14 +1125,14 @@ export function Dashboard() {
   >({ status: "loading" });
   const [isSigningOut, setIsSigningOut] = useState(false);
   const [signOutError, setSignOutError] = useState("");
-  const localData = useSyncExternalStore(
-    subscribeToLocalData,
-    getLocalDataSnapshot,
-    getServerDataSnapshot,
-  );
+  const [walletId, setWalletId] = useState<string | null>(null);
+  const [movements, setMovements] = useState<InvestmentMovement[]>([]);
+  const [portfolioStatus, setPortfolioStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [portfolioError, setPortfolioError] = useState("");
+  const [portfolioNotice, setPortfolioNotice] = useState("");
+  const [reloadPortfolioKey, setReloadPortfolioKey] = useState(0);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
-  const [storageSaveError, setStorageSaveError] = useState<string | null>(null);
   const [toast, setToast] = useState<InvestmentDetails | null>(null);
 
   const closeModal = useCallback(() => setIsModalOpen(false), []);
@@ -1197,7 +1163,7 @@ export function Dashboard() {
             setAuthStatus({
               status: "error",
               message:
-                process.env.NODE_ENV !== "production"
+                error.message.startsWith("Configure ") && process.env.NODE_ENV !== "production"
                   ? error.message
                   : "Não foi possível verificar sua sessão. Tente novamente.",
             });
@@ -1216,7 +1182,9 @@ export function Dashboard() {
         setAuthStatus({
           status: "error",
           message:
-            process.env.NODE_ENV !== "production" && error instanceof Error
+            process.env.NODE_ENV !== "production" &&
+            error instanceof Error &&
+            error.message.startsWith("Configure ")
               ? error.message
               : "Não foi possível verificar sua sessão. Tente novamente.",
         });
@@ -1231,6 +1199,63 @@ export function Dashboard() {
   useEffect(() => {
     if (authStatus.status === "unauthenticated") router.replace("/login");
   }, [authStatus.status, router]);
+
+  const authenticatedUserId =
+    authStatus.status === "authenticated" ? authStatus.user.id : null;
+
+  useEffect(() => {
+    if (!authenticatedUserId) return;
+    let active = true;
+
+    void Promise.resolve()
+      .then(async () => {
+        if (!active) return;
+        setPortfolioStatus("loading");
+        setPortfolioError("");
+        setPortfolioNotice("");
+        setWalletId(null);
+        setMovements([]);
+
+        const { data: wallet, error: walletError } = await getSupabaseClient()
+          .from("carteiras")
+          .select("id")
+          .eq("user_id", authenticatedUserId)
+          .order("created_at", { ascending: true })
+          .limit(1)
+          .maybeSingle();
+
+        if (walletError) throw walletError;
+        if (!wallet) {
+          if (!active) return;
+          setPortfolioError(
+            "Não encontramos uma carteira vinculada à sua conta. Tente novamente mais tarde.",
+          );
+          setPortfolioStatus("error");
+          return;
+        }
+
+        const loadedMovements = await fetchMovements(authenticatedUserId, wallet.id);
+        const { error: calculationError } = recalculatePortfolio(loadedMovements);
+        if (calculationError) throw new Error("invalid-movement-history");
+        if (!active) return;
+        setWalletId(wallet.id);
+        setMovements(loadedMovements);
+        setPortfolioStatus("ready");
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        setPortfolioError(
+          error instanceof Error && error.message === "invalid-movement-history"
+            ? "Não foi possível reconstruir a carteira a partir das movimentações. Revise o histórico e tente novamente."
+            : "Não foi possível carregar sua carteira. Verifique sua conexão e tente novamente.",
+        );
+        setPortfolioStatus("error");
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [authenticatedUserId, reloadPortfolioKey]);
 
   async function signOut() {
     setIsSigningOut(true);
@@ -1251,107 +1276,128 @@ export function Dashboard() {
     return () => window.clearTimeout(timeout);
   }, [toast]);
 
-  function persistLocalData(
-    nextMovements: InvestmentMovement[],
-    nextPortfolio: PortfolioAsset[],
-  ): string | null {
-    if (!localData.isStorageReady) return "Aguarde o carregamento dos dados da carteira.";
-    if (!localData.canPersist) {
-      return localData.storageError ?? "O armazenamento local está indisponível neste navegador.";
+  async function registerInvestment(investment: InvestmentDetails): Promise<string | null> {
+    if (authStatus.status !== "authenticated") {
+      return "Sua sessão expirou. Entre novamente para registrar a operação.";
     }
-
-    let previousMovements: string | null = null;
-    let previousPortfolio: string | null = null;
-    let previousValuesLoaded = false;
+    if (!walletId) return "Não foi possível identificar sua carteira. Atualize a página e tente novamente.";
 
     try {
-      previousMovements = window.localStorage.getItem(MOVEMENTS_STORAGE_KEY);
-      previousPortfolio = window.localStorage.getItem(PORTFOLIO_STORAGE_KEY);
-      previousValuesLoaded = true;
-      window.localStorage.setItem(MOVEMENTS_STORAGE_KEY, JSON.stringify(nextMovements));
-      window.localStorage.setItem(PORTFOLIO_STORAGE_KEY, JSON.stringify(nextPortfolio));
-      notifyLocalDataChanged();
-      return null;
-    } catch (error) {
-      if (previousValuesLoaded) {
-        try {
-          if (previousMovements === null) {
-            window.localStorage.removeItem(MOVEMENTS_STORAGE_KEY);
-          } else {
-            window.localStorage.setItem(MOVEMENTS_STORAGE_KEY, previousMovements);
-          }
-          if (previousPortfolio === null) {
-            window.localStorage.removeItem(PORTFOLIO_STORAGE_KEY);
-          } else {
-            window.localStorage.setItem(PORTFOLIO_STORAGE_KEY, previousPortfolio);
-          }
-        } catch (rollbackError) {
-          console.error("Falha ao restaurar os dados locais após erro de gravação.", rollbackError);
-        }
+      const currentMovements = await fetchMovements(authStatus.user.id, walletId);
+      const currentPortfolio = recalculatePortfolio(currentMovements);
+      if (currentPortfolio.error) {
+        return "Não foi possível validar sua carteira. Revise as movimentações e tente novamente.";
       }
 
-      console.error("Falha ao salvar os dados locais do APORTEI.", error);
-      return "Não foi possível salvar. Verifique o espaço disponível no navegador e tente novamente.";
+      const portfolioUpdate = applyInvestmentToPortfolio(
+        currentPortfolio.portfolio,
+        investment,
+      );
+      if (portfolioUpdate.error) return portfolioUpdate.error;
+
+      const { data, error } = await getSupabaseClient()
+        .from("movimentacoes")
+        .insert({
+          user_id: authStatus.user.id,
+          carteira_id: walletId,
+          tipo: investment.type,
+          classe: databaseAssetClassByUi[investment.assetClass],
+          ticker: investment.ticker,
+          data_operacao: investment.date,
+          quantidade: investment.quantity,
+          preco_unitario: investment.unitPrice,
+          taxas: investment.fees,
+          corretora: investment.broker || null,
+        })
+        .select(
+          "id,user_id,carteira_id,tipo,classe,ticker,data_operacao,quantidade,preco_unitario,taxas,corretora,created_at",
+        )
+        .single();
+
+      if (error) throw error;
+
+      const insertedMovement = mapDatabaseMovement(data as SupabaseMovementRow);
+      let updatedMovements: InvestmentMovement[];
+      try {
+        updatedMovements = await fetchMovements(authStatus.user.id, walletId);
+      } catch {
+        updatedMovements = [...currentMovements, insertedMovement];
+        setPortfolioNotice(
+          "Investimento registrado, mas não foi possível atualizar o histórico completo. Atualize a página para sincronizar.",
+        );
+      }
+
+      const recalculated = recalculatePortfolio(updatedMovements);
+      if (recalculated.error) {
+        setPortfolioError(
+          "Não foi possível reconstruir a carteira após o registro. Revise o histórico e tente novamente.",
+        );
+        setPortfolioStatus("error");
+        return null;
+      }
+
+      setMovements(updatedMovements);
+      setToast(investment);
+      closeModal();
+      return null;
+    } catch {
+      return "Não foi possível registrar o investimento. Verifique sua conexão e tente novamente.";
     }
   }
 
-  function registerInvestment(investment: InvestmentDetails) {
-    const portfolioUpdate = applyInvestmentToPortfolio(localData.portfolio, investment);
-    if (portfolioUpdate.error) return portfolioUpdate.error;
-
-    const grossValue = investment.quantity * investment.unitPrice;
-    const movement: InvestmentMovement = {
-      ...investment,
-      id:
-        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-          ? crypto.randomUUID()
-          : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-      totalValue:
-        investment.type === "compra"
-          ? grossValue + investment.fees
-          : grossValue - investment.fees,
-      createdAt: new Date().toISOString(),
-    };
-    const nextMovements = [...localData.movements, movement];
-
-    const persistError = persistLocalData(nextMovements, portfolioUpdate.portfolio);
-    if (persistError) {
-      setStorageSaveError(persistError);
-      return persistError;
+  async function deleteMovement(movementId: string): Promise<string | null> {
+    if (authStatus.status !== "authenticated" || !walletId) {
+      return "Não foi possível identificar sua sessão ou carteira. Atualize a página e tente novamente.";
     }
 
-    setStorageSaveError(null);
-    setToast(investment);
-    closeModal();
-    return null;
+    let deletionSucceeded = false;
+    try {
+      const { data, error } = await getSupabaseClient()
+        .from("movimentacoes")
+        .delete()
+        .eq("id", movementId)
+        .eq("user_id", authStatus.user.id)
+        .eq("carteira_id", walletId)
+        .select("id");
+
+      if (error) throw error;
+      if (!data?.length) return "Esta movimentação não foi encontrada ou não pode ser excluída.";
+      deletionSucceeded = true;
+
+      const updatedMovements = await fetchMovements(authStatus.user.id, walletId);
+      const recalculated = recalculatePortfolio(updatedMovements);
+      if (recalculated.error) {
+        setPortfolioError(
+          "Não foi possível reconstruir a carteira após a exclusão. Revise o histórico e tente novamente.",
+        );
+        setPortfolioStatus("error");
+        return null;
+      }
+      setMovements(updatedMovements);
+      setPortfolioNotice("");
+      return null;
+    } catch {
+      if (deletionSucceeded) {
+        setMovements((current) => current.filter((movement) => movement.id !== movementId));
+        setPortfolioNotice(
+          "Movimentação excluída, mas não foi possível sincronizar o histórico completo. Atualize a página.",
+        );
+        return null;
+      }
+      return "Não foi possível excluir a movimentação. Verifique sua conexão e tente novamente.";
+    }
   }
 
-  function deleteMovement(movementId: string) {
-    if (!localData.canPersist) {
-      return localData.storageError ?? "O armazenamento local está indisponível neste navegador.";
-    }
-
-    const nextMovements = localData.movements.filter((movement) => movement.id !== movementId);
-    if (nextMovements.length === localData.movements.length) {
-      return "Esta movimentação não foi encontrada no histórico.";
-    }
-
-    const recalculated = recalculatePortfolio(nextMovements);
-    if (recalculated.error) {
-      return `Não é possível excluir esta movimentação sem deixar o histórico inconsistente. ${recalculated.error}`;
-    }
-
-    const persistError = persistLocalData(nextMovements, recalculated.portfolio);
-    if (persistError) {
-      setStorageSaveError(persistError);
-      return persistError;
-    }
-
-    setStorageSaveError(null);
-    return null;
-  }
-
-  const visibleStorageError = storageSaveError ?? localData.storageError;
+  const isDemonstration = movements.length === 0;
+  const recalculatedPortfolio = recalculatePortfolio(movements);
+  const portfolio =
+    portfolioStatus === "ready" && isDemonstration
+      ? initialAssets
+      : recalculatedPortfolio.portfolio;
+  const totalInvested = portfolio.reduce(
+    (total, asset) => total + asset.quantity * asset.average,
+    0,
+  );
   if (authStatus.status === "loading" || authStatus.status === "unauthenticated") {
     return (
       <main className="auth-page dashboard-auth-loading">
@@ -1369,6 +1415,33 @@ export function Dashboard() {
           <h1>Não foi possível verificar sua sessão</h1>
           <p className="auth-message auth-error">{authStatus.message}</p>
           <a className="auth-submit auth-retry-link" href="/login">Ir para o login</a>
+        </section>
+      </main>
+    );
+  }
+  if (portfolioStatus === "loading") {
+    return (
+      <main className="auth-page dashboard-auth-loading">
+        <div className="auth-checking" role="status">
+          <span className="auth-spinner" />
+          <span>Carregando sua carteira...</span>
+        </div>
+      </main>
+    );
+  }
+  if (portfolioStatus === "error") {
+    return (
+      <main className="auth-page">
+        <section className="auth-card" role="alert">
+          <h1>Carteira indisponível</h1>
+          <p className="auth-message auth-error">{portfolioError}</p>
+          <button
+            className="auth-submit"
+            onClick={() => setReloadPortfolioKey((key) => key + 1)}
+            type="button"
+          >
+            Tentar novamente
+          </button>
         </section>
       </main>
     );
@@ -1422,17 +1495,52 @@ export function Dashboard() {
             <button
               className="primary-button"
               onClick={() => setIsModalOpen(true)}
-              disabled={!localData.isStorageReady}
+              disabled={portfolioStatus !== "ready"}
             >
               <Icon name="plus" size={18} /> Registrar investimento
             </button>
           </section>
 
+          {isDemonstration && (
+            <p className="demonstration-notice" role="note">
+              Dados demonstrativos — registre seu primeiro investimento para começar sua carteira.
+            </p>
+          )}
+          {portfolioNotice && (
+            <p className="portfolio-sync-notice" role="status">{portfolioNotice}</p>
+          )}
+
           <section className="metrics-grid" aria-label="Resumo da carteira">
-            <MetricCard label="Patrimônio total" value="R$ 127.450,80" note={<><span className="mini-trend">↗ 8,2%</span> vs. mês anterior</>} icon="wallet" iconClass="metric-icon-green" trend="↗ 17,47%" />
-            <MetricCard label="Total investido" value="R$ 108.500,00" note="Valor aplicado na carteira" icon="assets" iconClass="metric-icon-blue" />
-            <MetricCard label="Rentabilidade" value="+17,47%" note="Acima do CDI no período" icon="overview" iconClass="metric-icon-purple" trend="↗ 2,4%" />
-            <MetricCard label="Proventos acumulados" value="R$ 8.740,20" note="Recebidos ao longo do ano" icon="income" iconClass="metric-icon-gold" />
+            <MetricCard
+              label="Patrimônio total"
+              value={isDemonstration ? "R$ 127.450,80" : "—"}
+              note={isDemonstration ? <><span className="mini-trend">↗ 8,2%</span> vs. mês anterior</> : "Aguardando cotações de mercado"}
+              icon="wallet"
+              iconClass="metric-icon-green"
+              trend={isDemonstration ? "↗ 17,47%" : undefined}
+            />
+            <MetricCard
+              label="Total investido"
+              value={isDemonstration ? "R$ 108.500,00" : formatCurrency(totalInvested)}
+              note="Valor aplicado na carteira"
+              icon="assets"
+              iconClass="metric-icon-blue"
+            />
+            <MetricCard
+              label="Rentabilidade"
+              value={isDemonstration ? "+17,47%" : "—"}
+              note={isDemonstration ? "Acima do CDI no período" : "Indisponível sem cotações"}
+              icon="overview"
+              iconClass="metric-icon-purple"
+              trend={isDemonstration ? "↗ 2,4%" : undefined}
+            />
+            <MetricCard
+              label="Proventos acumulados"
+              value={isDemonstration ? "R$ 8.740,20" : "—"}
+              note={isDemonstration ? "Recebidos ao longo do ano" : "Sem movimentações de proventos"}
+              icon="income"
+              iconClass="metric-icon-gold"
+            />
           </section>
 
           <div className="overview-grid">
@@ -1441,38 +1549,45 @@ export function Dashboard() {
                 id="evolution-title"
                 title="Evolução do patrimônio"
                 description="Acompanhe o crescimento da sua carteira"
-                action={<button className="period-select">Este ano <Icon name="chevron" size={14} /></button>}
+                action={
+                  isDemonstration
+                    ? <button className="period-select">Este ano <Icon name="chevron" size={14} /></button>
+                    : undefined
+                }
               />
-              <div className="chart-summary"><strong>R$ 127.450,80</strong><span className="chart-growth">↗ 17,47%</span></div>
-              <p className="chart-caption">+ R$ 18.950,80 no período</p>
-              <EvolutionChart />
+              {isDemonstration ? (
+                <>
+                  <div className="chart-summary"><strong>R$ 127.450,80</strong><span className="chart-growth">↗ 17,47%</span></div>
+                  <p className="chart-caption">+ R$ 18.950,80 no período</p>
+                  <EvolutionChart />
+                </>
+              ) : (
+                <p className="portfolio-unavailable">
+                  A evolução será exibida quando houver cotações de mercado disponíveis.
+                </p>
+              )}
             </section>
-            <AllocationCard />
+            <AllocationCard isDemonstration={isDemonstration} />
           </div>
 
           <PortfolioTable
-            assets={localData.portfolio}
-            movementsCount={localData.movements.length}
+            assets={portfolio}
+            movementsCount={movements.length}
             onShowMovements={() => setIsHistoryOpen(true)}
           />
-          <NextContributionCard />
+          <NextContributionCard isDemonstration={isDemonstration} />
           <footer className="dashboard-footer">Seus dados são privados e estão sempre sob seu controle. <span>APORTEI <b>·</b> 2026</span></footer>
         </div>
       </main>
       {isModalOpen && <InvestmentModal onClose={closeModal} onSubmit={registerInvestment} />}
       {isHistoryOpen && (
         <MovementHistoryModal
-          movements={localData.movements}
+          movements={movements}
           onClose={closeHistory}
           onDelete={deleteMovement}
         />
       )}
       {toast && <SuccessToast investment={toast} onClose={() => setToast(null)} />}
-      {visibleStorageError && (
-        <div className="storage-warning" role="alert">
-          <span>{visibleStorageError}</span>
-        </div>
-      )}
     </div>
   );
 }

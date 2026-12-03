@@ -2474,3 +2474,43 @@ tbody tr:last-child td {
     margin-left: 17px;
   }
 }
+
+.demonstration-notice,
+.portfolio-sync-notice {
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  margin: -15px 0 20px;
+  padding: 10px 13px;
+}
+
+.demonstration-notice {
+  border: 1px solid #e8eee8;
+  background: #f2f6f2;
+  color: #64746a;
+}
+
+.portfolio-sync-notice {
+  border: 1px solid #f0dfb8;
+  background: #fff9eb;
+  color: #80642b;
+}
+
+.portfolio-unavailable {
+  display: grid;
+  min-height: 170px;
+  place-items: center;
+  color: var(--ink-500);
+  font-size: 12px;
+  line-height: 1.6;
+  padding: 20px;
+  text-align: center;
+}
+
+.auth-card > h1 + .auth-message {
+  margin-top: 16px;
+}
+
+.auth-card > .auth-submit {
+  margin-top: 4px;
+}
