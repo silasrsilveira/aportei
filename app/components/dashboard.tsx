@@ -4676,6 +4676,17 @@ export function Dashboard({
   const marketQuoteResultsRef = useRef(new Map<string, MarketQuoteResult>());
   const marketQuoteRequestsRef = useRef(new Map<string, Promise<MarketQuoteResult>>());
 
+  const registerParamHandled = useRef(false);
+
+  useEffect(() => {
+    if (registerParamHandled.current || portfolioStatus !== "ready") return;
+    registerParamHandled.current = true;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("registrar") !== "1") return;
+    setIsModalOpen(true);
+    router.replace(window.location.pathname);
+  }, [portfolioStatus, router]);
+
   const closeModal = useCallback(() => setIsModalOpen(false), []);
   const closeHistory = useCallback(() => setIsHistoryOpen(false), []);
   const closeAssetDetails = useCallback(() => setSelectedAssetTicker(null), []);

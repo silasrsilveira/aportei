@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
 import { getSupabaseClient } from "@/lib/supabase/client";
+import { getPostLoginPath } from "@/lib/onboarding";
 
 type AuthFormProps = {
   mode: "login" | "signup";
@@ -66,11 +67,18 @@ export function AuthForm({ mode }: AuthFormProps) {
         if (error) throw error;
 
         if (active && data.session) {
-          router.replace("/dashboard");
+          const destination = await getPostLoginPath(data.session.user.id);
+          if (active) router.replace(destination);
           return;
         }
       } catch (error) {
-        if (active) setErrorMessage(getConfigurationError(error));
+        if (active) {
+          setErrorMessage(
+            error instanceof Error && error.message.startsWith("Configure ")
+              ? getConfigurationError(error)
+              : "Não foi possível verificar sua configuração inicial. Tente novamente.",
+          );
+        }
       }
 
       if (active) setIsCheckingSession(false);
@@ -86,6 +94,7 @@ export function AuthForm({ mode }: AuthFormProps) {
     event.preventDefault();
     setErrorMessage("");
     setSuccessMessage("");
+    let authenticated = false;
 
     const trimmedName = name.trim();
     const trimmedEmail = email.trim();
@@ -128,7 +137,8 @@ export function AuthForm({ mode }: AuthFormProps) {
         if (error) throw error;
 
         if (data.session) {
-          router.replace("/dashboard");
+          authenticated = true;
+          router.replace(await getPostLoginPath(data.session.user.id));
           return;
         }
 
@@ -138,17 +148,20 @@ export function AuthForm({ mode }: AuthFormProps) {
         return;
       }
 
-      const { error } = await supabase.auth.signInWithPassword({
+      const { data, error } = await supabase.auth.signInWithPassword({
         email: trimmedEmail,
         password,
       });
       if (error) throw error;
-      router.replace("/dashboard");
+      authenticated = true;
+      router.replace(await getPostLoginPath(data.user.id));
     } catch (error) {
       setErrorMessage(
         error instanceof Error && error.message.startsWith("Configure ")
           ? getConfigurationError(error)
-          : getFriendlyAuthError(error, mode),
+          : authenticated
+            ? "Sua sessão foi iniciada, mas não foi possível verificar a configuração da conta. Tente novamente."
+            : getFriendlyAuthError(error, mode),
       );
     } finally {
       setIsSubmitting(false);
