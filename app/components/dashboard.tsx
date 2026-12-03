@@ -6,12 +6,29 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type FormEvent,
   type ReactNode,
 } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import type { User } from "@supabase/supabase-js";
+import {
+  allocationClassKeys,
+  calculateDistribution,
+  defaultAllocationGoals,
+  getAllocationGoalTotal,
+  type AllocationClass,
+  type AllocationValues,
+} from "@/lib/allocation-planner";
+import {
+  getAllocationGoalsServerSnapshot,
+  getAllocationGoalsSnapshot,
+  parseAllocationGoalsSnapshot,
+  saveAllocationGoals,
+  saveLatestAllocationPlan,
+  subscribeToAllocationGoals,
+} from "@/lib/allocation-planner-storage";
 import {
   isExactTickerNotFoundError,
   matchesMarketTicker,
@@ -137,7 +154,7 @@ const navigation: { label: string; icon: IconName; href: string }[] = [
   { label: "Minha Carteira", icon: "wallet", href: "/carteira" },
   { label: "Ativos", icon: "assets", href: "#assets" },
   { label: "Proventos", icon: "income", href: "#income" },
-  { label: "Planejar Aporte", icon: "plan", href: "#planning" },
+  { label: "Planejar Aporte", icon: "plan", href: "/planejar-aporte" },
   { label: "Metas", icon: "goals", href: "#goals" },
   { label: "Relatórios", icon: "reports", href: "#reports" },
 ];
@@ -204,6 +221,37 @@ function formatSharePercentage(value: number | null) {
   return `${new Intl.NumberFormat("pt-BR", {
     maximumFractionDigits: 2,
   }).format(value)}%`;
+}
+
+function parseBrlAmount(value: string) {
+  const normalized = value.trim().replace(/[R$\s]/g, "");
+  if (!normalized || !/^[\d.,]+$/.test(normalized)) return null;
+
+  const parsedValue = normalized.includes(",")
+    ? Number(normalized.replace(/\./g, "").replace(",", "."))
+    : /^\d{1,3}(\.\d{3})+$/.test(normalized)
+      ? Number(normalized.replace(/\./g, ""))
+      : Number(normalized);
+  return Number.isFinite(parsedValue) && parsedValue >= 0 ? parsedValue : null;
+}
+
+function toCurrencyCents(value: number) {
+  return Math.round((value + Number.EPSILON) * 100);
+}
+
+function formatAmountInput(value: number) {
+  return new Intl.NumberFormat("pt-BR", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value);
+}
+
+function formatPercentagePoints(value: number | null) {
+  if (value === null || !Number.isFinite(value)) return "—";
+  const formatted = new Intl.NumberFormat("pt-BR", {
+    maximumFractionDigits: 2,
+  }).format(Math.abs(value));
+  return `${value > 0 ? "+" : value < 0 ? "−" : ""}${formatted} p.p.`;
 }
 
 function calculateAssetValuation(asset: DisplayAsset, portfolioValue = 0) {
@@ -1748,6 +1796,54 @@ const walletClasses: {
   { assetClass: "Renda Fixa", label: "Renda Fixa", color: "var(--gold-400)" },
 ];
 
+const plannerClasses: {
+  key: AllocationClass;
+  label: string;
+  assetClass: AssetClass;
+  color: string;
+}[] = [
+  { key: "acao", label: "Ações", assetClass: "Ação", color: "var(--green-600)" },
+  { key: "fii", label: "FIIs", assetClass: "FII", color: "var(--mint-500)" },
+  { key: "etf", label: "ETFs", assetClass: "ETF", color: "var(--blue-400)" },
+  { key: "renda_fixa", label: "Renda Fixa", assetClass: "Renda Fixa", color: "var(--gold-400)" },
+];
+
+const plannerClassKeyByAssetClass: Record<AssetClass, AllocationClass> = {
+  "Ação": "acao",
+  FII: "fii",
+  ETF: "etf",
+  "Renda Fixa": "renda_fixa",
+};
+
+function allocationInputsFromGoals(goals: AllocationValues) {
+  return {
+    acao: String(goals.acao),
+    fii: String(goals.fii),
+    etf: String(goals.etf),
+    renda_fixa: String(goals.renda_fixa),
+  };
+}
+
+function parseAllocationInputs(
+  inputs: Record<AllocationClass, string>,
+): AllocationValues | null {
+  const acao = parseBrlAmount(inputs.acao);
+  const fii = parseBrlAmount(inputs.fii);
+  const etf = parseBrlAmount(inputs.etf);
+  const rendaFixa = parseBrlAmount(inputs.renda_fixa);
+  const values = [acao, fii, etf, rendaFixa];
+  if (values.some((value) => value === null || value < 0 || value > 100)) {
+    return null;
+  }
+
+  return {
+    acao: acao ?? 0,
+    fii: fii ?? 0,
+    etf: etf ?? 0,
+    renda_fixa: rendaFixa ?? 0,
+  };
+}
+
 function WalletPageContent({
   assets,
   movements,
@@ -2191,7 +2287,532 @@ function WalletPageContent({
   );
 }
 
-export function Dashboard({ view = "overview" }: { view?: "overview" | "portfolio" }) {
+function AllocationPlannerPage({
+  assets,
+  movementsCount,
+  marketStatus,
+}: {
+  assets: DisplayAsset[];
+  movementsCount: number;
+  marketStatus: "idle" | "loading" | "ready";
+}) {
+  const savedGoalsSnapshot = useSyncExternalStore(
+    subscribeToAllocationGoals,
+    getAllocationGoalsSnapshot,
+    getAllocationGoalsServerSnapshot,
+  );
+  const savedGoalsResult = parseAllocationGoalsSnapshot(savedGoalsSnapshot);
+  const [editedGoalInputs, setEditedGoalInputs] = useState<
+    Record<AllocationClass, string> | null
+  >(null);
+  const goalInputs =
+    editedGoalInputs ??
+    allocationInputsFromGoals(
+      savedGoalsResult.ok ? savedGoalsResult.goals : defaultAllocationGoals,
+    );
+  const [amountInput, setAmountInput] = useState("");
+  const [distributionInputs, setDistributionInputs] = useState<
+    Record<AllocationClass, string>
+  >({ acao: "", fii: "", etf: "", renda_fixa: "" });
+  const [simulation, setSimulation] = useState<AllocationValues | null>(null);
+  const [plannerError, setPlannerError] = useState("");
+  const [distributionError, setDistributionError] = useState("");
+  const [storageError, setStorageError] = useState("");
+  const [isSaved, setIsSaved] = useState(false);
+
+  const goals = parseAllocationInputs(goalInputs);
+  const goalTotal = goals ? getAllocationGoalTotal(goals) : null;
+  const goalsAreBalanced =
+    goals !== null &&
+    goalTotal !== null &&
+    Math.abs(goalTotal - 100) <= 0.000001;
+  const amount = parseBrlAmount(amountInput);
+  const amountIsValid =
+    amount !== null && amount > 0 && toCurrencyCents(amount) > 0;
+
+  const currentValues: AllocationValues = {
+    acao: 0,
+    fii: 0,
+    etf: 0,
+    renda_fixa: 0,
+  };
+  for (const asset of assets) {
+    if (asset.price === null || !Number.isFinite(asset.price)) continue;
+    const value = asset.quantity * asset.price;
+    if (!Number.isFinite(value) || value < 0) continue;
+    const key = plannerClassKeyByAssetClass[asset.assetClass];
+    currentValues[key] += value;
+  }
+  const currentPortfolioValue = allocationClassKeys.reduce(
+    (total, assetClass) => total + currentValues[assetClass],
+    0,
+  );
+  const missingQuoteCount = assets.filter(
+    (asset) => asset.price === null || !Number.isFinite(asset.price),
+  ).length;
+  const marketFieldsLoading = assets.some((asset) => asset.quoteLoading);
+  const allCurrentValuesAvailable =
+    assets.length === 0 || currentPortfolioValue > 0;
+  const marketReady =
+    assets.length === 0 ||
+    (marketStatus === "ready" && !marketFieldsLoading);
+  const canSimulate =
+    movementsCount > 0 &&
+    amountIsValid &&
+    goalsAreBalanced &&
+    marketReady &&
+    allCurrentValuesAvailable;
+
+  const parsedDistribution: Record<AllocationClass, number | null> = {
+    acao: parseBrlAmount(distributionInputs.acao),
+    fii: parseBrlAmount(distributionInputs.fii),
+    etf: parseBrlAmount(distributionInputs.etf),
+    renda_fixa: parseBrlAmount(distributionInputs.renda_fixa),
+  };
+  const distributionIsValid = allocationClassKeys.every(
+    (assetClass) => parsedDistribution[assetClass] !== null,
+  );
+  const distributedCents = allocationClassKeys.reduce(
+    (total, assetClass) =>
+      total + toCurrencyCents(parsedDistribution[assetClass] ?? 0),
+    0,
+  );
+  const contributionCents = amountIsValid ? toCurrencyCents(amount) : 0;
+  const remainingCents = Math.max(0, contributionCents - distributedCents);
+  const distributionExceedsContribution =
+    distributedCents > contributionCents;
+  const canSave =
+    simulation !== null &&
+    goals !== null &&
+    goalsAreBalanced &&
+    distributionIsValid &&
+    !distributionExceedsContribution &&
+    remainingCents === 0 &&
+    amountIsValid;
+  const projectedPortfolioValue =
+    currentPortfolioValue + distributedCents / 100;
+
+  function invalidateSimulation() {
+    setSimulation(null);
+    setDistributionInputs({ acao: "", fii: "", etf: "", renda_fixa: "" });
+    setDistributionError("");
+    setPlannerError("");
+    setIsSaved(false);
+  }
+
+  function handleGoalChange(assetClass: AllocationClass, value: string) {
+    const nextInputs = { ...goalInputs, [assetClass]: value };
+    setEditedGoalInputs(nextInputs);
+    invalidateSimulation();
+
+    const nextGoals = parseAllocationInputs(nextInputs);
+    if (nextGoals) {
+      const result = saveAllocationGoals(nextGoals);
+      setStorageError(result.ok ? "" : result.error);
+    }
+  }
+
+  function handleSimulation() {
+    setPlannerError("");
+    setDistributionError("");
+    setIsSaved(false);
+    if (!canSimulate || amount === null || goals === null) {
+      if (movementsCount === 0) {
+        setPlannerError(
+          "Registre investimentos para simular com base na sua carteira.",
+        );
+      } else if (!amountIsValid) {
+        setPlannerError("Informe um valor de aporte de pelo menos R$ 0,01.");
+      } else if (!goalsAreBalanced) {
+        setPlannerError("As metas precisam totalizar 100%.");
+      } else if (!marketReady) {
+        setPlannerError("Aguarde o carregamento das cotações para simular.");
+      } else {
+        setPlannerError(
+          "Não há cotações disponíveis para calcular a distribuição atual.",
+        );
+      }
+      return;
+    }
+
+    try {
+      const result = calculateDistribution(amount, currentValues, goals);
+      setSimulation(result);
+      setDistributionInputs({
+        acao: formatAmountInput(result.acao),
+        fii: formatAmountInput(result.fii),
+        etf: formatAmountInput(result.etf),
+        renda_fixa: formatAmountInput(result.renda_fixa),
+      });
+    } catch {
+      setSimulation(null);
+      setPlannerError("Não foi possível calcular a simulação. Revise os valores.");
+    }
+  }
+
+  function handleDistributionChange(
+    assetClass: AllocationClass,
+    value: string,
+  ) {
+    const parsedValue = parseBrlAmount(value);
+    if (value.trim() && parsedValue === null) {
+      setDistributionError("Informe um valor válido para cada classe.");
+      return;
+    }
+
+    if (parsedValue !== null && amountIsValid) {
+      const otherClassesCents = allocationClassKeys
+        .filter((key) => key !== assetClass)
+        .reduce(
+          (total, key) =>
+            total + toCurrencyCents(parseBrlAmount(distributionInputs[key]) ?? 0),
+          0,
+        );
+      if (otherClassesCents + toCurrencyCents(parsedValue) > contributionCents) {
+        setDistributionError("A distribuição não pode ultrapassar o valor do aporte.");
+        return;
+      }
+    }
+
+    setDistributionInputs((current) => ({ ...current, [assetClass]: value }));
+    setDistributionError("");
+    setIsSaved(false);
+  }
+
+  function handleSavePlanning() {
+    if (!canSave || amount === null || goals === null) return;
+
+    const distribution: AllocationValues = {
+      acao: parsedDistribution.acao ?? 0,
+      fii: parsedDistribution.fii ?? 0,
+      etf: parsedDistribution.etf ?? 0,
+      renda_fixa: parsedDistribution.renda_fixa ?? 0,
+    };
+    const result = saveLatestAllocationPlan({
+      date: new Date().toISOString(),
+      amount: contributionCents / 100,
+      goals,
+      distribution,
+    });
+    if (!result.ok) {
+      setStorageError(result.error);
+      setIsSaved(false);
+      return;
+    }
+
+    setStorageError("");
+    setPlannerError("");
+    setIsSaved(true);
+  }
+
+  return (
+    <>
+      <section className="planner-page-heading">
+        <div>
+          <p className="wallet-eyebrow">ESTRATÉGIA PESSOAL</p>
+          <h1>Planejar Aporte</h1>
+          <p className="wallet-page-subtitle">
+            Simule como distribuir um novo aporte de acordo com as metas definidas por você.
+          </p>
+        </div>
+      </section>
+
+      <p className="planner-disclaimer" role="note">
+        O Aportei organiza sua estratégia com base nas metas que você definiu. As simulações não constituem recomendação de investimento.
+      </p>
+
+      {movementsCount === 0 && (
+        <section className="planner-empty-notice" role="status">
+          <p>
+            Primeiro registre seus investimentos para planejar um aporte com base na sua carteira.
+          </p>
+          <Link className="secondary-button" href="/carteira">
+            Ir para Minha Carteira
+          </Link>
+        </section>
+      )}
+
+      <div className="planner-setup-grid">
+        <section className="panel planner-card" aria-labelledby="planner-amount-title">
+          <div className="wallet-section-heading">
+            <div>
+              <h2 id="planner-amount-title">Quanto você pretende aportar?</h2>
+              <p>Informe o valor que deseja simular.</p>
+            </div>
+          </div>
+          <label className="planner-amount-field">
+            <span>Valor do aporte</span>
+            <span className="money-input">
+              <span>R$</span>
+              <input
+                type="text"
+                inputMode="decimal"
+                autoComplete="off"
+                placeholder="1.500,00"
+                value={amountInput}
+                aria-invalid={Boolean(amountInput) && !amountIsValid}
+                onChange={(event) => {
+                  setAmountInput(event.target.value);
+                  invalidateSimulation();
+                }}
+              />
+            </span>
+          </label>
+          <button
+            className="primary-button planner-simulate-button"
+            type="button"
+            disabled={!canSimulate}
+            onClick={handleSimulation}
+          >
+            Simular aporte
+          </button>
+          {amountInput && !amountIsValid && (
+            <p className="planner-inline-error" role="alert">
+              Informe um valor válido de pelo menos R$ 0,01.
+            </p>
+          )}
+        </section>
+
+        <section className="panel planner-card" aria-labelledby="planner-goals-title">
+          <div className="wallet-section-heading">
+            <div>
+              <h2 id="planner-goals-title">Minha estratégia</h2>
+              <p>Defina percentuais por classe de ativo.</p>
+            </div>
+          </div>
+          <div className="planner-goal-grid">
+            {plannerClasses.map((item) => (
+              <label className="planner-goal-field" key={item.key}>
+                <span className="planner-goal-name">
+                  <i style={{ backgroundColor: item.color }} />
+                  {item.label}
+                </span>
+                <span className="planner-percent-input">
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={goalInputs[item.key]}
+                    aria-label={`Meta percentual para ${item.label}`}
+                    aria-invalid={goals === null}
+                    onChange={(event) => handleGoalChange(item.key, event.target.value)}
+                  />
+                  <span>%</span>
+                </span>
+              </label>
+            ))}
+          </div>
+          <p
+            className={`planner-goal-total${goalsAreBalanced ? " balanced" : " unbalanced"}`}
+            aria-live="polite"
+          >
+            Total das metas: {goalTotal === null ? "—" : formatSharePercentage(goalTotal)}
+          </p>
+          {!goalsAreBalanced && (
+            <p className="planner-inline-error" role="alert">
+              As metas precisam totalizar 100%.
+            </p>
+          )}
+        </section>
+      </div>
+
+      <section className="panel planner-card planner-current-card" aria-labelledby="planner-current-title">
+        <div className="wallet-section-heading">
+          <div>
+            <h2 id="planner-current-title">Situação atual</h2>
+            <p>Distribuição da carteira cotada em relação às metas.</p>
+          </div>
+          {marketFieldsLoading && (
+            <span className="planner-market-loading" role="status">Carregando cotações...</span>
+          )}
+        </div>
+        {marketStatus === "ready" && missingQuoteCount > 0 && (
+          <p className="planner-market-warning" role="status">
+            Alguns ativos não puderam ser considerados na distribuição por falta de cotação.
+          </p>
+        )}
+        <div className="planner-current-table-wrap">
+          <table className="planner-current-table">
+            <thead>
+              <tr>
+                <th>Classe</th>
+                <th className="align-right">Atual</th>
+                <th className="align-right">Meta</th>
+                <th className="align-right">Diferença</th>
+              </tr>
+            </thead>
+            <tbody>
+              {plannerClasses.map((item) => {
+                const currentPercentage =
+                  currentPortfolioValue > 0
+                    ? (currentValues[item.key] / currentPortfolioValue) * 100
+                    : assets.length === 0
+                      ? 0
+                      : null;
+                const targetPercentage = goals?.[item.key] ?? null;
+                const difference =
+                  currentPercentage !== null && targetPercentage !== null
+                    ? currentPercentage - targetPercentage
+                    : null;
+                return (
+                  <tr key={item.key}>
+                    <td>
+                      <span className="planner-table-class">
+                        <i style={{ backgroundColor: item.color }} />
+                        {item.label}
+                      </span>
+                    </td>
+                    <td className="align-right">
+                      {marketFieldsLoading
+                        ? <span className="market-skeleton" aria-label="Carregando percentual atual" />
+                        : formatSharePercentage(currentPercentage)}
+                    </td>
+                    <td className="align-right">{formatSharePercentage(targetPercentage)}</td>
+                    <td className="align-right">{formatPercentagePoints(difference)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        {assets.length > 0 && marketStatus === "ready" && currentPortfolioValue === 0 && (
+          <p className="planner-inline-error" role="status">
+            Não há cotações disponíveis para calcular a distribuição atual.
+          </p>
+        )}
+      </section>
+
+      {plannerError && <p className="planner-inline-error" role="alert">{plannerError}</p>}
+      {(storageError || (!savedGoalsResult.ok ? savedGoalsResult.error : "")) && (
+        <p className="planner-storage-error" role="alert">
+          {storageError || (!savedGoalsResult.ok ? savedGoalsResult.error : "")}
+        </p>
+      )}
+
+      {simulation && goals && (
+        <section className="panel planner-card planner-result-card" aria-labelledby="planner-result-title">
+          <div className="wallet-section-heading">
+            <div>
+              <h2 id="planner-result-title">Simulação do seu aporte</h2>
+              <p>Distribuição matemática conforme as metas cadastradas.</p>
+            </div>
+          </div>
+
+          <div className="planner-results-grid">
+            {plannerClasses.map((item) => {
+              const currentPercentage =
+                currentPortfolioValue > 0
+                  ? (currentValues[item.key] / currentPortfolioValue) * 100
+                  : 0;
+              const allocatedAmount = parsedDistribution[item.key] ?? 0;
+              const projectedPercentage =
+                projectedPortfolioValue > 0
+                  ? ((currentValues[item.key] + allocatedAmount) /
+                      projectedPortfolioValue) *
+                    100
+                  : 0;
+              return (
+                <article className="planner-result-class" key={item.key}>
+                  <header>
+                    <span><i style={{ backgroundColor: item.color }} />{item.label}</span>
+                  </header>
+                  <div className="planner-result-values">
+                    <span>Hoje <strong>{formatSharePercentage(currentPercentage)}</strong></span>
+                    <span>Meta <strong>{formatSharePercentage(goals[item.key])}</strong></span>
+                  </div>
+                  <label className="planner-distribution-field">
+                    <span>Valor simulado</span>
+                    <span className="money-input">
+                      <span>R$</span>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        value={distributionInputs[item.key]}
+                        aria-label={`Valor simulado para ${item.label}`}
+                        aria-invalid={Boolean(distributionError)}
+                        onChange={(event) =>
+                          handleDistributionChange(item.key, event.target.value)
+                        }
+                      />
+                    </span>
+                  </label>
+                  <div className="planner-projection">
+                    <span>Após distribuir <strong>{formatSharePercentage(projectedPercentage)}</strong></span>
+                    <div className="planner-projection-stages">
+                      {[
+                        { label: "Atual", value: currentPercentage, className: "current" },
+                        { label: "Projetado", value: projectedPercentage, className: "projected" },
+                        { label: "Meta", value: goals[item.key], className: "target" },
+                      ].map((stage) => (
+                        <div className="planner-projection-stage" key={stage.label}>
+                          <span>{stage.label}</span>
+                          <div className="planner-projection-track" aria-hidden="true">
+                            <span
+                              className={`planner-projection-fill ${stage.className}`}
+                              style={{
+                                width: `${Math.min(100, Math.max(0, stage.value))}%`,
+                              }}
+                            />
+                          </div>
+                          <strong>{formatSharePercentage(stage.value)}</strong>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+
+          <div className="planner-distribution-summary" aria-live="polite">
+            <span>
+              Total distribuído
+              <strong>{formatCurrency(distributedCents / 100)}</strong>
+            </span>
+            <span>
+              Sobra para distribuir
+              <strong>
+                {distributionIsValid
+                  ? formatCurrency(remainingCents / 100)
+                  : "—"}
+              </strong>
+            </span>
+          </div>
+          {distributionError && (
+            <p className="planner-inline-error" role="alert">{distributionError}</p>
+          )}
+          {remainingCents > 0 && distributionIsValid && (
+            <p className="planner-adjustment-help">
+              Ajuste os valores para distribuir o saldo restante antes de salvar.
+            </p>
+          )}
+
+          <div className="planner-result-actions">
+            {isSaved && (
+              <p className="planner-saved-message" role="status">Planejamento salvo.</p>
+            )}
+            <button
+              className="primary-button"
+              type="button"
+              disabled={!canSave}
+              onClick={handleSavePlanning}
+            >
+              Salvar planejamento
+            </button>
+          </div>
+          <p className="planner-no-portfolio-change">
+            Esta simulação não altera sua carteira.
+          </p>
+        </section>
+      )}
+    </>
+  );
+}
+
+export function Dashboard({
+  view = "overview",
+}: {
+  view?: "overview" | "portfolio" | "planner";
+}) {
   const router = useRouter();
   const [authStatus, setAuthStatus] = useState<
     | { status: "loading" }
@@ -2673,14 +3294,29 @@ export function Dashboard({ view = "overview" }: { view?: "overview" | "portfoli
       <Sidebar
         userName={fullName}
         userInitials={userInitials}
-        activeHref={view === "portfolio" ? "/carteira" : "/"}
+        activeHref={
+          view === "portfolio"
+            ? "/carteira"
+            : view === "planner"
+              ? "/planejar-aporte"
+              : "/"
+        }
       />
-      <main className="main-content" id={view === "portfolio" ? "portfolio" : "overview"}>
+      <main
+        className="main-content"
+        id={view === "overview" ? "overview" : view === "portfolio" ? "portfolio" : "planning"}
+      >
         <header className="topbar">
           <div className="breadcrumb">
             <Link href="/">Início</Link>
             <Icon name="chevron" size={14} />
-            <strong>{view === "portfolio" ? "Minha Carteira" : "Visão geral"}</strong>
+            <strong>
+              {view === "portfolio"
+                ? "Minha Carteira"
+                : view === "planner"
+                  ? "Planejar Aporte"
+                  : "Visão geral"}
+            </strong>
           </div>
           <div className="topbar-actions">
             <button className="icon-button notification-button" aria-label="Notificações">
@@ -2826,7 +3462,7 @@ export function Dashboard({ view = "overview" }: { view?: "overview" | "portfoli
           <NextContributionCard isDemonstration={isDemonstration} />
           <footer className="dashboard-footer">Seus dados são privados e estão sempre sob seu controle. <span>APORTEI <b>·</b> 2026</span></footer>
             </>
-          ) : (
+          ) : view === "portfolio" ? (
             <WalletPageContent
               assets={displayPortfolio}
               movements={movements}
@@ -2840,6 +3476,12 @@ export function Dashboard({ view = "overview" }: { view?: "overview" | "portfoli
               onRegister={() => setIsModalOpen(true)}
               onShowMovements={() => setIsHistoryOpen(true)}
               onSelectAsset={setSelectedAssetTicker}
+            />
+          ) : (
+            <AllocationPlannerPage
+              assets={displayPortfolio}
+              movementsCount={movements.length}
+              marketStatus={marketStatus}
             />
           )}
         </div>
