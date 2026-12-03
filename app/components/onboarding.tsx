@@ -6,6 +6,8 @@ import { useEffect, useRef, useState } from "react";
 import { allocationClassKeys, type AllocationClass } from "@/lib/allocation-planner";
 import { getPostLoginPath, markOnboardingCompleted } from "@/lib/onboarding";
 import { getSupabaseClient } from "@/lib/supabase/client";
+import { LegalUpdateModal } from "./legal-update-modal";
+import { checkLegalAcceptances, syncLegalAcceptancesAfterLogin } from "@/lib/legal/acceptance";
 
 const classLabels: Record<AllocationClass, string> = {
   acao: "Ações",
@@ -34,7 +36,48 @@ export function Onboarding() {
   const [percentages, setPercentages] = useState<Partial<Record<AllocationClass, string>>>({});
   const [message, setMessage] = useState("");
   const [isBusy, setIsBusy] = useState(false);
+  const [isLegalModalOpen, setIsLegalModalOpen] = useState(false);
+  const [legalSyncCompleted, setLegalSyncCompleted] = useState(false);
   const headingRef = useRef<HTMLHeadingElement>(null);
+
+  // Sync and check legal acceptances
+  useEffect(() => {
+    if (!userId || legalSyncCompleted) return;
+
+    let active = true;
+
+    const syncAndCheck = async () => {
+      try {
+        const supabase = getSupabaseClient();
+
+        // Sync acceptances from signup metadata
+        await syncLegalAcceptancesAfterLogin(supabase, userId);
+
+        if (!active) return;
+
+        // Check if acceptances are up to date
+        const { hasAllAcceptances } = await checkLegalAcceptances(supabase, userId);
+
+        if (!active) return;
+
+        if (!hasAllAcceptances) {
+          setIsLegalModalOpen(true);
+        }
+      } catch (err) {
+        console.error("Error syncing legal acceptances:", err);
+      } finally {
+        if (active) {
+          setLegalSyncCompleted(true);
+        }
+      }
+    };
+
+    void syncAndCheck();
+
+    return () => {
+      active = false;
+    };
+  }, [userId, legalSyncCompleted]);
 
   useEffect(() => {
     let active = true;
@@ -307,6 +350,11 @@ export function Onboarding() {
           </>
         )}
       </section>
+      <LegalUpdateModal
+        isOpen={isLegalModalOpen}
+        onClose={() => setIsLegalModalOpen(false)}
+        onAccept={() => setIsLegalModalOpen(false)}
+      />
     </main>
   );
 }

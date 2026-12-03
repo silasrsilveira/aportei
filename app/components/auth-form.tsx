@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
 import { getSupabaseClient } from "@/lib/supabase/client";
 import { getPostLoginPath } from "@/lib/onboarding";
+import { LEGAL_VERSIONS } from "@/lib/legal/versions";
 
 type AuthFormProps = {
   mode: "login" | "signup";
@@ -139,7 +140,14 @@ export function AuthForm({ mode }: AuthFormProps) {
         const { data, error } = await supabase.auth.signUp({
           email: trimmedEmail,
           password,
-          options: { data: { name: trimmedName } },
+          options: {
+            data: {
+              name: trimmedName,
+              legal_termos_version: LEGAL_VERSIONS.termos,
+              legal_privacidade_version: LEGAL_VERSIONS.privacidade,
+              legal_accepted_at: new Date().toISOString(),
+            },
+          },
         });
         if (error) throw error;
 

@@ -36,6 +36,8 @@ import {
   type MarketQuoteResult,
 } from "@/lib/market-data";
 import { getSupabaseClient } from "@/lib/supabase/client";
+import { LegalUpdateModal } from "./legal-update-modal";
+import { checkLegalAcceptances, syncLegalAcceptancesAfterLogin } from "@/lib/legal/acceptance";
 
 type IconName =
   | "overview"
@@ -4673,6 +4675,8 @@ export function Dashboard({
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [toast, setToast] = useState<InvestmentDetails | null>(null);
   const [selectedAssetTicker, setSelectedAssetTicker] = useState<string | null>(null);
+  const [isLegalModalOpen, setIsLegalModalOpen] = useState(false);
+  const [legalSyncCompleted, setLegalSyncCompleted] = useState(false);
   const marketQuoteResultsRef = useRef(new Map<string, MarketQuoteResult>());
   const marketQuoteRequestsRef = useRef(new Map<string, Promise<MarketQuoteResult>>());
 
@@ -4784,6 +4788,46 @@ export function Dashboard({
   useEffect(() => {
     if (authStatus.status === "unauthenticated") router.replace("/login");
   }, [authStatus.status, router]);
+
+  // Sync and check legal acceptances after first login
+  useEffect(() => {
+    if (authStatus.status !== "authenticated" || legalSyncCompleted) return;
+
+    let active = true;
+
+    const syncAndCheck = async () => {
+      try {
+        const supabase = getSupabaseClient();
+        const userId = authStatus.user.id;
+
+        // Sync acceptances from signup metadata
+        await syncLegalAcceptancesAfterLogin(supabase, userId);
+
+        if (!active) return;
+
+        // Check if acceptances are up to date
+        const { hasAllAcceptances } = await checkLegalAcceptances(supabase, userId);
+
+        if (!active) return;
+
+        if (!hasAllAcceptances) {
+          setIsLegalModalOpen(true);
+        }
+      } catch (err) {
+        console.error("Error syncing legal acceptances:", err);
+      } finally {
+        if (active) {
+          setLegalSyncCompleted(true);
+        }
+      }
+    };
+
+    void syncAndCheck();
+
+    return () => {
+      active = false;
+    };
+  }, [authStatus, legalSyncCompleted]);
 
   const authenticatedUserId =
     authStatus.status === "authenticated" ? authStatus.user.id : null;
@@ -5373,6 +5417,11 @@ export function Dashboard({
         />
       )}
       {toast && <SuccessToast investment={toast} onClose={() => setToast(null)} />}
+      <LegalUpdateModal
+        isOpen={isLegalModalOpen}
+        onClose={() => setIsLegalModalOpen(false)}
+        onAccept={() => setIsLegalModalOpen(false)}
+      />
     </div>
   );
 }

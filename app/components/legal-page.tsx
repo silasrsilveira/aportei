@@ -2,10 +2,13 @@
 
 import Link from "next/link";
 import { type ReactNode } from "react";
+import type { LegalType } from "@/lib/legal/versions";
 
 type LegalPageProps = {
   title: string;
   lastUpdated: string;
+  version?: string;
+  legalType?: LegalType;
   children: ReactNode;
 };
 

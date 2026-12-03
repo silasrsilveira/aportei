@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { LegalPage } from "../components/legal-page";
+import { formatVersionDate, LEGAL_VERSIONS } from "@/lib/legal/versions";
 
 export const metadata = {
   title: "Termos de Uso | Aportei",
@@ -9,7 +10,12 @@ export const metadata = {
 
 export default function TermosPage() {
   return (
-    <LegalPage title="Termos de Uso" lastUpdated="03 de dezembro de 2026">
+    <LegalPage 
+      title="Termos de Uso" 
+      lastUpdated={formatVersionDate(LEGAL_VERSIONS.termos)}
+      version={LEGAL_VERSIONS.termos}
+      legalType="termos"
+    >
       <section id="sobre">
         <h2>1. Sobre o Aportei</h2>
         <p>

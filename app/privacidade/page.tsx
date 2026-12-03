@@ -1,4 +1,5 @@
 import { LegalPage } from "../components/legal-page";
+import { formatVersionDate, LEGAL_VERSIONS } from "@/lib/legal/versions";
 
 export const metadata = {
   title: "Política de Privacidade | Aportei",
@@ -8,7 +9,12 @@ export const metadata = {
 
 export default function PrivacidadePage() {
   return (
-    <LegalPage title="Política de Privacidade" lastUpdated="03 de dezembro de 2026">
+    <LegalPage 
+      title="Política de Privacidade" 
+      lastUpdated={formatVersionDate(LEGAL_VERSIONS.privacidade)}
+      version={LEGAL_VERSIONS.privacidade}
+      legalType="privacidade"
+    >
       <section id="quem-somos">
         <h2>1. Quem Somos</h2>
         <p>
