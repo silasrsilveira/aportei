@@ -6,7 +6,7 @@ import {
   useEffect,
   useRef,
   useState,
-  useSyncExternalStore,
+  type ChangeEvent,
   type FormEvent,
   type ReactNode,
 } from "react";
@@ -15,19 +15,16 @@ import { useRouter } from "next/navigation";
 import type { User } from "@supabase/supabase-js";
 import {
   allocationClassKeys,
-  calculateDistribution,
+  calcularDistribuicaoAporte,
   defaultAllocationGoals,
   getAllocationGoalTotal,
   type AllocationClass,
   type AllocationValues,
 } from "@/lib/allocation-planner";
 import {
-  getAllocationGoalsServerSnapshot,
-  getAllocationGoalsSnapshot,
-  parseAllocationGoalsSnapshot,
-  saveAllocationGoals,
-  saveLatestAllocationPlan,
-  subscribeToAllocationGoals,
+  readLegacyAllocationGoals,
+  removeLegacyAllocationGoals,
+  removeLegacyLatestPlan,
 } from "@/lib/allocation-planner-storage";
 import {
   isExactTickerNotFoundError,
@@ -224,7 +221,7 @@ function formatSharePercentage(value: number | null) {
 }
 
 function parseBrlAmount(value: string) {
-  const normalized = value.trim().replace(/[R$\s]/g, "");
+  const normalized = value.trim().replace(/R\$/gi, "").replace(/\s/g, "");
   if (!normalized || !/^[\d.,]+$/.test(normalized)) return null;
 
   const parsedValue = normalized.includes(",")
@@ -233,6 +230,92 @@ function parseBrlAmount(value: string) {
       ? Number(normalized.replace(/\./g, ""))
       : Number(normalized);
   return Number.isFinite(parsedValue) && parsedValue >= 0 ? parsedValue : null;
+}
+
+function formatBrlDraft(value: string) {
+  const normalized = value.trim().replace(/R\$/gi, "").replace(/\s/g, "");
+  if (!normalized) return "";
+
+  const formatInteger = (digits: string) =>
+    digits.replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+  const commaIndex = normalized.indexOf(",");
+  if (commaIndex >= 0) {
+    const integerDigits = normalized
+      .slice(0, commaIndex)
+      .replace(/\D/g, "");
+    const decimalDigits = normalized
+      .slice(commaIndex + 1)
+      .replace(/\D/g, "")
+      .slice(0, 2);
+    return `${formatInteger(integerDigits || "0")},${decimalDigits}`;
+  }
+
+  const dotDecimalMatch = /^(\d+)\.(\d{1,2})$/.exec(normalized);
+  if (dotDecimalMatch && !/^\d{1,3}(\.\d{3})+$/.test(normalized)) {
+    return `${formatInteger(dotDecimalMatch[1])},${dotDecimalMatch[2]}`;
+  }
+
+  const integerDigits = normalized.replace(/\D/g, "");
+  return `${formatInteger(integerDigits)},00`;
+}
+
+function handleBrlInputChange(
+  event: ChangeEvent<HTMLInputElement>,
+  onChange: (value: string) => void,
+) {
+  const input = event.currentTarget;
+  const rawValue = input.value;
+  const selectionStart = input.selectionStart ?? rawValue.length;
+  const rawCommaIndex = rawValue.indexOf(",");
+  const dotDecimalMatch = /^(\d+)\.(\d{1,2})$/.exec(rawValue);
+  const usesDotAsDecimal =
+    rawCommaIndex < 0 &&
+    dotDecimalMatch !== null &&
+    !/^\d{1,3}(\.\d{3})+$/.test(rawValue);
+  const decimalMode =
+    (rawCommaIndex >= 0 && selectionStart > rawCommaIndex) ||
+    (usesDotAsDecimal && selectionStart > rawValue.indexOf("."));
+  const digitsBeforeCaret = rawValue
+    .slice(0, selectionStart)
+    .replace(/\D/g, "").length;
+  const integerDigitsBeforeCaret =
+    rawCommaIndex >= 0 && selectionStart > rawCommaIndex
+      ? rawValue.slice(0, rawCommaIndex).replace(/\D/g, "").length
+      : usesDotAsDecimal && selectionStart > rawValue.indexOf(".")
+        ? dotDecimalMatch?.[1].length ?? digitsBeforeCaret
+        : digitsBeforeCaret;
+  const decimalDigitsBeforeCaret =
+    rawCommaIndex >= 0 && selectionStart > rawCommaIndex
+      ? rawValue.slice(rawCommaIndex + 1, selectionStart).replace(/\D/g, "").length
+      : usesDotAsDecimal && selectionStart > rawValue.indexOf(".")
+        ? rawValue.slice(rawValue.indexOf(".") + 1, selectionStart).replace(/\D/g, "").length
+        : 0;
+  const formattedValue = formatBrlDraft(rawValue);
+
+  onChange(formattedValue);
+  window.requestAnimationFrame(() => {
+    let position = 0;
+    let digitsSeen = 0;
+    const formattedCommaIndex = formattedValue.indexOf(",");
+    const integerEnd = formattedCommaIndex >= 0
+      ? formattedCommaIndex
+      : formattedValue.length;
+    const targetDigits = decimalMode
+      ? integerDigitsBeforeCaret + decimalDigitsBeforeCaret
+      : integerDigitsBeforeCaret;
+    while (
+      position < formattedValue.length &&
+      digitsSeen < targetDigits &&
+      (decimalMode || position < integerEnd)
+    ) {
+      if (/\d/.test(formattedValue[position])) digitsSeen += 1;
+      position += 1;
+    }
+    if (decimalMode && formattedCommaIndex >= 0) {
+      position = Math.max(position, formattedCommaIndex + 1);
+    }
+    input.setSelectionRange(position, position);
+  });
 }
 
 function toCurrencyCents(value: number) {
@@ -1844,6 +1927,86 @@ function parseAllocationInputs(
   };
 }
 
+type AllocationPlan = {
+  id: string;
+  amount: number;
+  goals: AllocationValues;
+  distribution: AllocationValues;
+  createdAt: string;
+};
+
+const allocationClassByDatabaseKey: Record<string, AllocationClass> = {
+  acao: "acao",
+  fii: "fii",
+  etf: "etf",
+  renda_fixa: "renda_fixa",
+};
+
+function allocationValuesFromUnknown(value: unknown): AllocationValues | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  const values = allocationClassKeys.map((assetClass) => record[assetClass]);
+  if (
+    values.some(
+      (item) =>
+        typeof item !== "number" || !Number.isFinite(item) || item < 0,
+    )
+  ) {
+    return null;
+  }
+  return {
+    acao: record.acao as number,
+    fii: record.fii as number,
+    etf: record.etf as number,
+    renda_fixa: record.renda_fixa as number,
+  };
+}
+
+function mapDatabaseGoals(
+  rows: { classe: string; percentual: number | string }[],
+): AllocationValues | null {
+  const goals: AllocationValues = { acao: 0, fii: 0, etf: 0, renda_fixa: 0 };
+  for (const row of rows) {
+    const key = allocationClassByDatabaseKey[row.classe];
+    const percentage = Number(row.percentual);
+    if (
+      !key ||
+      !Number.isFinite(percentage) ||
+      percentage < 0 ||
+      percentage > 100
+    ) {
+      return null;
+    }
+    goals[key] = percentage;
+  }
+  return goals;
+}
+
+function mapDatabasePlan(row: {
+  id: string;
+  valor_aporte: number | string;
+  metas: unknown;
+  distribuicao: unknown;
+  created_at: string;
+}): AllocationPlan | null {
+  const amount = Number(row.valor_aporte);
+  const goals = allocationValuesFromUnknown(row.metas);
+  const distribution = allocationValuesFromUnknown(row.distribuicao);
+  if (
+    !row.id ||
+    !Number.isFinite(amount) ||
+    amount <= 0 ||
+    !goals ||
+    !distribution ||
+    !row.created_at
+  ) {
+    return null;
+  }
+  return { id: row.id, amount, goals, distribution, createdAt: row.created_at };
+}
+
 function WalletPageContent({
   assets,
   movements,
@@ -2291,25 +2454,31 @@ function AllocationPlannerPage({
   assets,
   movementsCount,
   marketStatus,
+  userId,
+  walletId,
 }: {
   assets: DisplayAsset[];
   movementsCount: number;
   marketStatus: "idle" | "loading" | "ready";
+  userId: string;
+  walletId: string;
 }) {
-  const savedGoalsSnapshot = useSyncExternalStore(
-    subscribeToAllocationGoals,
-    getAllocationGoalsSnapshot,
-    getAllocationGoalsServerSnapshot,
+  const [goalInputs, setGoalInputs] = useState(
+    { acao: "", fii: "", etf: "", renda_fixa: "" },
   );
-  const savedGoalsResult = parseAllocationGoalsSnapshot(savedGoalsSnapshot);
-  const [editedGoalInputs, setEditedGoalInputs] = useState<
-    Record<AllocationClass, string> | null
+  const [goalLoadStatus, setGoalLoadStatus] = useState<
+    "loading" | "ready" | "error"
+  >("loading");
+  const [goalLoadError, setGoalLoadError] = useState("");
+  const [goalSaveError, setGoalSaveError] = useState("");
+  const [goalSaveSuccess, setGoalSaveSuccess] = useState("");
+  const [isSavingGoals, setIsSavingGoals] = useState(false);
+  const [savedGoals, setSavedGoals] = useState<AllocationValues | null>(null);
+  const [hasSupabaseGoals, setHasSupabaseGoals] = useState(false);
+  const [legacyGoals, setLegacyGoals] = useState<AllocationValues | null>(null);
+  const [migrationChoice, setMigrationChoice] = useState<
+    "pending" | "standard" | null
   >(null);
-  const goalInputs =
-    editedGoalInputs ??
-    allocationInputsFromGoals(
-      savedGoalsResult.ok ? savedGoalsResult.goals : defaultAllocationGoals,
-    );
   const [amountInput, setAmountInput] = useState("");
   const [distributionInputs, setDistributionInputs] = useState<
     Record<AllocationClass, string>
@@ -2317,10 +2486,141 @@ function AllocationPlannerPage({
   const [simulation, setSimulation] = useState<AllocationValues | null>(null);
   const [plannerError, setPlannerError] = useState("");
   const [distributionError, setDistributionError] = useState("");
-  const [storageError, setStorageError] = useState("");
   const [isSaved, setIsSaved] = useState(false);
+  const [isSavingPlan, setIsSavingPlan] = useState(false);
+  const [planSaveError, setPlanSaveError] = useState("");
+  const [plans, setPlans] = useState<AllocationPlan[]>([]);
+  const [plansStatus, setPlansStatus] = useState<
+    "loading" | "ready" | "error"
+  >("loading");
+  const [plansError, setPlansError] = useState("");
+  const [selectedPlan, setSelectedPlan] = useState<AllocationPlan | null>(null);
+  const [confirmingPlanId, setConfirmingPlanId] = useState<string | null>(null);
+  const [deletingPlanId, setDeletingPlanId] = useState<string | null>(null);
+  const [planDeleteError, setPlanDeleteError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    Promise.resolve().then(async () => {
+      const { data, error } = await getSupabaseClient()
+        .from("metas_alocacao")
+        .select("classe, percentual")
+        .eq("user_id", userId)
+        .eq("carteira_id", walletId);
+      if (!active) return;
+      if (error) {
+        setGoalLoadStatus("error");
+        setGoalLoadError(
+          "Não foi possível carregar sua estratégia. Tente novamente.",
+        );
+        return;
+      }
+
+      const rows = (data ?? []) as {
+        classe: string;
+        percentual: number | string;
+      }[];
+      if (rows.length > 0) {
+        const loadedGoals = mapDatabaseGoals(rows);
+        if (!loadedGoals) {
+          setGoalLoadStatus("error");
+          setGoalLoadError(
+            "Não foi possível interpretar as metas salvas. Tente novamente.",
+          );
+          return;
+        }
+        setGoalInputs(allocationInputsFromGoals(loadedGoals));
+        setSavedGoals(loadedGoals);
+        setHasSupabaseGoals(true);
+        setLegacyGoals(null);
+        setMigrationChoice(null);
+      } else {
+        const localGoals = readLegacyAllocationGoals();
+        setGoalInputs(
+          allocationInputsFromGoals(
+            localGoals.status === "valid"
+              ? localGoals.goals
+              : defaultAllocationGoals,
+          ),
+        );
+        setSavedGoals(null);
+        setHasSupabaseGoals(false);
+        setLegacyGoals(
+          localGoals.status === "valid" ? localGoals.goals : null,
+        );
+        setMigrationChoice(
+          localGoals.status === "valid" ? "pending" : "standard",
+        );
+        if (localGoals.status === "error") {
+          setGoalSaveError(
+            "Não foi possível acessar a estratégia salva neste dispositivo.",
+          );
+        }
+      }
+      setGoalLoadStatus("ready");
+    }).catch(() => {
+      if (!active) return;
+      setGoalLoadStatus("error");
+      setGoalLoadError(
+        "Não foi possível carregar sua estratégia. Tente novamente.",
+      );
+    });
+    return () => {
+      active = false;
+    };
+  }, [userId, walletId]);
+
+  useEffect(() => {
+    let active = true;
+    Promise.resolve().then(async () => {
+      const { data, error } = await getSupabaseClient()
+        .from("planejamentos")
+        .select("id, valor_aporte, metas, distribuicao, created_at")
+        .eq("user_id", userId)
+        .eq("carteira_id", walletId)
+        .order("created_at", { ascending: false })
+        .limit(5);
+      if (!active) return;
+      if (error) {
+        setPlansStatus("error");
+        setPlansError(
+          "Não foi possível carregar os planejamentos recentes.",
+        );
+        return;
+      }
+      const loadedPlans = ((data ?? []) as {
+        id: string;
+        valor_aporte: number | string;
+        metas: unknown;
+        distribuicao: unknown;
+        created_at: string;
+      }[])
+        .map(mapDatabasePlan)
+        .filter((plan): plan is AllocationPlan => plan !== null);
+      setPlans(loadedPlans);
+      setPlansStatus("ready");
+    }).catch(() => {
+      if (!active) return;
+      setPlansStatus("error");
+      setPlansError(
+        "Não foi possível carregar os planejamentos recentes.",
+      );
+    });
+    return () => {
+      active = false;
+    };
+  }, [userId, walletId]);
 
   const goals = parseAllocationInputs(goalInputs);
+  const goalsChanged =
+    goals !== null &&
+    savedGoals !== null &&
+    allocationClassKeys.some(
+      (assetClass) => goals[assetClass] !== savedGoals[assetClass],
+    );
+  const migrationPending =
+    !hasSupabaseGoals && legacyGoals !== null && migrationChoice === "pending";
+
   const goalTotal = goals ? getAllocationGoalTotal(goals) : null;
   const goalsAreBalanced =
     goals !== null &&
@@ -2358,6 +2658,7 @@ function AllocationPlannerPage({
     (marketStatus === "ready" && !marketFieldsLoading);
   const canSimulate =
     movementsCount > 0 &&
+    goalLoadStatus === "ready" &&
     amountIsValid &&
     goalsAreBalanced &&
     marketReady &&
@@ -2398,18 +2699,136 @@ function AllocationPlannerPage({
     setDistributionError("");
     setPlannerError("");
     setIsSaved(false);
+    setPlanSaveError("");
   }
 
   function handleGoalChange(assetClass: AllocationClass, value: string) {
     const nextInputs = { ...goalInputs, [assetClass]: value };
-    setEditedGoalInputs(nextInputs);
-    invalidateSimulation();
-
-    const nextGoals = parseAllocationInputs(nextInputs);
-    if (nextGoals) {
-      const result = saveAllocationGoals(nextGoals);
-      setStorageError(result.ok ? "" : result.error);
+    setGoalInputs(nextInputs);
+    if (migrationPending) {
+      setMigrationChoice("standard");
     }
+    setGoalSaveError("");
+    setGoalSaveSuccess("");
+    invalidateSimulation();
+  }
+
+  async function saveGoals(nextGoals: AllocationValues, importing: boolean) {
+    if (isSavingGoals || goalLoadStatus !== "ready") return;
+    setIsSavingGoals(true);
+    setGoalSaveError("");
+    setGoalSaveSuccess("");
+    try {
+      const supabase = getSupabaseClient();
+      const records = allocationClassKeys.map((assetClass) => ({
+        user_id: userId,
+        carteira_id: walletId,
+        classe: assetClass,
+        percentual: nextGoals[assetClass],
+      }));
+
+      if (importing) {
+        const { data: existing, error: existingError } = await supabase
+          .from("metas_alocacao")
+          .select("classe, percentual")
+          .eq("user_id", userId)
+          .eq("carteira_id", walletId);
+        if (existingError) {
+          setGoalSaveError(
+            "Não foi possível confirmar se já existe uma estratégia. Tente novamente.",
+          );
+          return;
+        }
+        if (existing && existing.length > 0) {
+          const currentGoals = mapDatabaseGoals(
+            existing as { classe: string; percentual: number | string }[],
+          );
+          if (currentGoals) {
+            setGoalInputs(allocationInputsFromGoals(currentGoals));
+            setSavedGoals(currentGoals);
+            setHasSupabaseGoals(true);
+            setLegacyGoals(null);
+            setMigrationChoice(null);
+          }
+          setGoalSaveError(
+            "Já existe uma estratégia salva. Ela foi mantida sem alterações.",
+          );
+          return;
+        }
+        const { error } = await supabase
+          .from("metas_alocacao")
+          .insert(records);
+        if (error) {
+          setGoalSaveError(
+            "Não foi possível importar a estratégia. Atualize os dados e tente novamente.",
+          );
+          return;
+        }
+      } else {
+        const { error } = await supabase
+          .from("metas_alocacao")
+          .upsert(records, { onConflict: "carteira_id,classe" });
+        if (error) {
+          setGoalSaveError(
+            "Não foi possível salvar sua estratégia. Verifique os valores e tente novamente.",
+          );
+          return;
+        }
+      }
+
+      setSavedGoals(nextGoals);
+      setHasSupabaseGoals(true);
+      setLegacyGoals(null);
+      setMigrationChoice(null);
+      setGoalSaveSuccess("Estratégia salva com sucesso.");
+      if (!removeLegacyAllocationGoals()) {
+        setGoalSaveError(
+          "Estratégia salva, mas não foi possível remover a cópia antiga deste dispositivo.",
+        );
+      }
+      setPlannerError("");
+      setIsSaved(false);
+      setSimulation(null);
+      setDistributionInputs({ acao: "", fii: "", etf: "", renda_fixa: "" });
+    } catch {
+      setGoalSaveError(
+        "Não foi possível salvar sua estratégia. Tente novamente.",
+      );
+    } finally {
+      setIsSavingGoals(false);
+    }
+  }
+
+  function handleSaveGoals() {
+    if (
+      !goals ||
+      !goalsAreBalanced ||
+      allocationClassKeys.some(
+        (assetClass) => goals[assetClass] < 0 || goals[assetClass] > 100,
+      )
+    ) {
+      setGoalSaveError("As metas precisam totalizar 100%.");
+      return;
+    }
+    void saveGoals(goals, false);
+  }
+
+  function handleImportLegacyGoals() {
+    if (!legacyGoals || !migrationPending) return;
+    const total = getAllocationGoalTotal(legacyGoals);
+    if (Math.abs(total - 100) > 0.000001) {
+      setGoalSaveError("A estratégia deste dispositivo não é válida para importar.");
+      return;
+    }
+    void saveGoals(legacyGoals, true);
+  }
+
+  function handleUseDefaultGoals() {
+    setGoalInputs(allocationInputsFromGoals(defaultAllocationGoals));
+    setMigrationChoice("standard");
+    setGoalSaveError("");
+    setGoalSaveSuccess("");
+    invalidateSimulation();
   }
 
   function handleSimulation() {
@@ -2436,7 +2855,7 @@ function AllocationPlannerPage({
     }
 
     try {
-      const result = calculateDistribution(amount, currentValues, goals);
+      const result = calcularDistribuicaoAporte(amount, currentValues, goals);
       setSimulation(result);
       setDistributionInputs({
         acao: formatAmountInput(result.acao),
@@ -2479,30 +2898,100 @@ function AllocationPlannerPage({
     setIsSaved(false);
   }
 
-  function handleSavePlanning() {
+  async function handleSavePlanning() {
     if (!canSave || amount === null || goals === null) return;
 
     const distribution: AllocationValues = {
-      acao: parsedDistribution.acao ?? 0,
-      fii: parsedDistribution.fii ?? 0,
-      etf: parsedDistribution.etf ?? 0,
-      renda_fixa: parsedDistribution.renda_fixa ?? 0,
+      acao: toCurrencyCents(parsedDistribution.acao ?? 0) / 100,
+      fii: toCurrencyCents(parsedDistribution.fii ?? 0) / 100,
+      etf: toCurrencyCents(parsedDistribution.etf ?? 0) / 100,
+      renda_fixa: toCurrencyCents(parsedDistribution.renda_fixa ?? 0) / 100,
     };
-    const result = saveLatestAllocationPlan({
-      date: new Date().toISOString(),
-      amount: contributionCents / 100,
-      goals,
-      distribution,
-    });
-    if (!result.ok) {
-      setStorageError(result.error);
-      setIsSaved(false);
-      return;
-    }
+    setIsSavingPlan(true);
+    setPlanSaveError("");
+    try {
+      const { data, error } = await getSupabaseClient()
+        .from("planejamentos")
+        .insert({
+          user_id: userId,
+          carteira_id: walletId,
+          valor_aporte: contributionCents / 100,
+          metas: goals,
+          distribuicao: distribution,
+        })
+        .select("id, valor_aporte, metas, distribuicao, created_at")
+        .single();
+      if (error || !data) {
+        setPlanSaveError(
+          "Não foi possível salvar o planejamento. Tente novamente.",
+        );
+        setIsSaved(false);
+        return;
+      }
+      const savedPlan = mapDatabasePlan(data as {
+        id: string;
+        valor_aporte: number | string;
+        metas: unknown;
+        distribuicao: unknown;
+        created_at: string;
+      });
+      if (!savedPlan) {
+        setPlanSaveError(
+          "O planejamento foi enviado, mas não foi possível confirmar o registro.",
+        );
+        setIsSaved(false);
+        return;
+      }
 
-    setStorageError("");
-    setPlannerError("");
-    setIsSaved(true);
+      setPlans((current) =>
+        [savedPlan, ...current.filter((plan) => plan.id !== savedPlan.id)].slice(
+          0,
+          5,
+        ),
+      );
+      setPlansStatus("ready");
+      setPlansError("");
+      removeLegacyLatestPlan();
+      setPlannerError("");
+      setIsSaved(true);
+    } catch {
+      setPlanSaveError(
+        "Não foi possível salvar o planejamento. Tente novamente.",
+      );
+      setIsSaved(false);
+    } finally {
+      setIsSavingPlan(false);
+    }
+  }
+
+  async function handleDeletePlan(plan: AllocationPlan) {
+    if (confirmingPlanId !== plan.id || deletingPlanId !== null) return;
+    setDeletingPlanId(plan.id);
+    setPlanDeleteError("");
+    try {
+      const { data, error } = await getSupabaseClient()
+        .from("planejamentos")
+        .delete()
+        .eq("id", plan.id)
+        .eq("user_id", userId)
+        .eq("carteira_id", walletId)
+        .select("id");
+      if (error || !data || data.length === 0) {
+        setPlanDeleteError(
+          "Não foi possível excluir o planejamento. Tente novamente.",
+        );
+        return;
+      }
+      setPlans((current) => current.filter((item) => item.id !== plan.id));
+      setSelectedPlan(null);
+      setConfirmingPlanId(null);
+    } catch {
+      setPlanDeleteError(
+        "Não foi possível excluir o planejamento. Tente novamente.",
+      );
+    } finally {
+      setDeletingPlanId(null);
+    }
   }
 
   return (
@@ -2551,8 +3040,14 @@ function AllocationPlannerPage({
                 placeholder="1.500,00"
                 value={amountInput}
                 aria-invalid={Boolean(amountInput) && !amountIsValid}
+                onBlur={() => {
+                  const parsedAmount = parseBrlAmount(amountInput);
+                  if (parsedAmount !== null) {
+                    setAmountInput(formatAmountInput(parsedAmount));
+                  }
+                }}
                 onChange={(event) => {
-                  setAmountInput(event.target.value);
+                  handleBrlInputChange(event, setAmountInput);
                   invalidateSimulation();
                 }}
               />
@@ -2580,6 +3075,14 @@ function AllocationPlannerPage({
               <p>Defina percentuais por classe de ativo.</p>
             </div>
           </div>
+          {goalLoadStatus === "loading" && (
+            <p className="planner-adjustment-help" role="status">
+              Carregando suas metas...
+            </p>
+          )}
+          {goalLoadError && (
+            <p className="planner-inline-error" role="alert">{goalLoadError}</p>
+          )}
           <div className="planner-goal-grid">
             {plannerClasses.map((item) => (
               <label className="planner-goal-field" key={item.key}>
@@ -2594,6 +3097,7 @@ function AllocationPlannerPage({
                     value={goalInputs[item.key]}
                     aria-label={`Meta percentual para ${item.label}`}
                     aria-invalid={goals === null}
+                    disabled={goalLoadStatus !== "ready" || isSavingGoals}
                     onChange={(event) => handleGoalChange(item.key, event.target.value)}
                   />
                   <span>%</span>
@@ -2607,11 +3111,69 @@ function AllocationPlannerPage({
           >
             Total das metas: {goalTotal === null ? "—" : formatSharePercentage(goalTotal)}
           </p>
-          {!goalsAreBalanced && (
+          {goalLoadStatus === "ready" && !goalsAreBalanced && (
             <p className="planner-inline-error" role="alert">
               As metas precisam totalizar 100%.
             </p>
           )}
+          <p className="planner-adjustment-help">
+            Esta simulação utiliza as metas exibidas acima.
+          </p>
+          {migrationPending && (
+            <div className="planner-migration-notice" role="status">
+              <p>Encontramos uma estratégia salva neste dispositivo.</p>
+              <div className="planner-result-actions">
+                <button
+                  className="secondary-button"
+                  type="button"
+                  disabled={isSavingGoals || !goalsAreBalanced}
+                  onClick={handleImportLegacyGoals}
+                >
+                  {isSavingGoals ? "Importando..." : "Importar estratégia"}
+                </button>
+                <button
+                  className="secondary-button"
+                  type="button"
+                  disabled={isSavingGoals}
+                  onClick={handleUseDefaultGoals}
+                >
+                  Usar estratégia padrão
+                </button>
+              </div>
+            </div>
+          )}
+          {hasSupabaseGoals && goalsChanged && (
+            <p className="planner-inline-warning" role="status">
+              Alterações não salvas
+            </p>
+          )}
+          {goalSaveSuccess && (
+            <p className="planner-saved-message" role="status">
+              {goalSaveSuccess}
+            </p>
+          )}
+          {goalSaveError && (
+            <p className="planner-inline-error" role="alert">{goalSaveError}</p>
+          )}
+          {goalLoadStatus === "ready" && !migrationPending &&
+            (!hasSupabaseGoals || goalsChanged) && (
+              <button
+                className="primary-button planner-simulate-button"
+                type="button"
+                disabled={
+                  isSavingGoals ||
+                  !goalsAreBalanced ||
+                  goalLoadStatus !== "ready"
+                }
+                onClick={handleSaveGoals}
+              >
+                {isSavingGoals
+                  ? "Salvando estratégia..."
+                  : hasSupabaseGoals
+                    ? "Salvar alterações"
+                    : "Salvar minha estratégia"}
+              </button>
+            )}
         </section>
       </div>
 
@@ -2682,18 +3244,28 @@ function AllocationPlannerPage({
       </section>
 
       {plannerError && <p className="planner-inline-error" role="alert">{plannerError}</p>}
-      {(storageError || (!savedGoalsResult.ok ? savedGoalsResult.error : "")) && (
-        <p className="planner-storage-error" role="alert">
-          {storageError || (!savedGoalsResult.ok ? savedGoalsResult.error : "")}
-        </p>
-      )}
 
       {simulation && goals && (
         <section className="panel planner-card planner-result-card" aria-labelledby="planner-result-title">
           <div className="wallet-section-heading">
             <div>
               <h2 id="planner-result-title">Simulação do seu aporte</h2>
-              <p>Distribuição matemática conforme as metas cadastradas.</p>
+              <p>Distribuição matemática conforme as metas exibidas acima.</p>
+            </div>
+          </div>
+
+          <div className="planner-portfolio-summary" aria-label="Resumo patrimonial da simulação">
+            <div>
+              <span>Patrimônio atual</span>
+              <strong>{formatCurrency(currentPortfolioValue)}</strong>
+            </div>
+            <div>
+              <span>Novo aporte</span>
+              <strong>{formatCurrency(contributionCents / 100)}</strong>
+            </div>
+            <div>
+              <span>Patrimônio projetado</span>
+              <strong>{formatCurrency(currentPortfolioValue + contributionCents / 100)}</strong>
             </div>
           </div>
 
@@ -2710,6 +3282,14 @@ function AllocationPlannerPage({
                       projectedPortfolioValue) *
                     100
                   : 0;
+              const projectedClassBalance =
+                currentValues[item.key] + allocatedAmount;
+              const targetClassBalance =
+                (currentPortfolioValue + contributionCents / 100) *
+                (goals[item.key] / 100);
+              const classAlreadyAboveGoal =
+                toCurrencyCents(allocatedAmount) === 0 &&
+                currentValues[item.key] > targetClassBalance;
               return (
                 <article className="planner-result-class" key={item.key}>
                   <header>
@@ -2720,21 +3300,43 @@ function AllocationPlannerPage({
                     <span>Meta <strong>{formatSharePercentage(goals[item.key])}</strong></span>
                   </div>
                   <label className="planner-distribution-field">
-                    <span>Valor simulado</span>
-                    <span className="money-input">
+                    <span>Valor do aporte nesta classe</span>
+                    <span className="money-input planner-contribution-input">
                       <span>R$</span>
                       <input
                         type="text"
                         inputMode="decimal"
                         value={distributionInputs[item.key]}
-                        aria-label={`Valor simulado para ${item.label}`}
+                        aria-label={`Valor do aporte nesta classe: ${item.label}`}
                         aria-invalid={Boolean(distributionError)}
+                        onBlur={() => {
+                          const parsedValue = parseBrlAmount(
+                            distributionInputs[item.key],
+                          );
+                          if (parsedValue !== null) {
+                            setDistributionInputs((current) => ({
+                              ...current,
+                              [item.key]: formatAmountInput(parsedValue),
+                            }));
+                          }
+                        }}
                         onChange={(event) =>
-                          handleDistributionChange(item.key, event.target.value)
+                          handleBrlInputChange(event, (formattedValue) =>
+                            handleDistributionChange(item.key, formattedValue),
+                          )
                         }
                       />
                     </span>
                   </label>
+                  <div className="planner-class-balance">
+                    <span>Valor atual: {formatCurrency(currentValues[item.key])}</span>
+                    <strong>
+                      Saldo projetado da classe: {formatCurrency(projectedClassBalance)}
+                    </strong>
+                    {classAlreadyAboveGoal && (
+                      <small>Esta classe já está acima da meta definida.</small>
+                    )}
+                  </div>
                   <div className="planner-projection">
                     <span>Após distribuir <strong>{formatSharePercentage(projectedPercentage)}</strong></span>
                     <div className="planner-projection-stages">
@@ -2788,21 +3390,168 @@ function AllocationPlannerPage({
 
           <div className="planner-result-actions">
             {isSaved && (
-              <p className="planner-saved-message" role="status">Planejamento salvo.</p>
+              <p className="planner-saved-message" role="status">
+                Planejamento salvo com sucesso.
+              </p>
             )}
             <button
               className="primary-button"
               type="button"
-              disabled={!canSave}
+              disabled={!canSave || isSavingPlan}
               onClick={handleSavePlanning}
             >
-              Salvar planejamento
+              {isSavingPlan ? "Salvando planejamento..." : "Salvar planejamento"}
             </button>
           </div>
+          {planSaveError && (
+            <p className="planner-inline-error" role="alert">{planSaveError}</p>
+          )}
           <p className="planner-no-portfolio-change">
             Esta simulação não altera sua carteira.
           </p>
         </section>
+      )}
+
+      <section className="panel planner-card planner-history-card" aria-labelledby="planner-history-title">
+        <div className="wallet-section-heading">
+          <div>
+            <h2 id="planner-history-title">Planejamentos recentes</h2>
+            <p>Últimos planejamentos salvos nesta carteira.</p>
+          </div>
+          {plansStatus === "loading" && (
+            <span className="planner-market-loading" role="status">
+              Carregando histórico...
+            </span>
+          )}
+        </div>
+        {plansError && (
+          <p className="planner-inline-error" role="alert">{plansError}</p>
+        )}
+        {plansStatus === "ready" && plans.length === 0 && (
+          <p className="planner-adjustment-help">
+            Seus planejamentos salvos aparecerão aqui.
+          </p>
+        )}
+        {planDeleteError && (
+          <p className="planner-inline-error" role="alert">{planDeleteError}</p>
+        )}
+        {plans.length > 0 && (
+          <div className="planner-history-list">
+            {plans.map((plan) => (
+              <article className="planner-history-item" key={plan.id}>
+                <div className="planner-history-overview">
+                  <strong>{formatReferenceDate(plan.createdAt) ?? "—"}</strong>
+                  <span>Aporte planejado: {formatCurrency(plan.amount)}</span>
+                  <p>
+                    {plannerClasses
+                      .filter((item) => plan.distribution[item.key] > 0)
+                      .map(
+                        (item) =>
+                          `${item.label}: ${formatCurrency(plan.distribution[item.key])}`,
+                      )
+                      .join(" · ") || "Nenhuma classe recebeu valor."}
+                  </p>
+                </div>
+                <div className="planner-history-actions">
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    onClick={() => setSelectedPlan(plan)}
+                  >
+                    Ver detalhes
+                  </button>
+                  {confirmingPlanId === plan.id ? (
+                    <div className="planner-delete-confirmation">
+                      <p>
+                        Excluir este planejamento? Isso exclui apenas o planejamento;
+                        sua carteira e movimentações não serão alteradas.
+                      </p>
+                      <button
+                        className="secondary-button"
+                        type="button"
+                        disabled={deletingPlanId === plan.id}
+                        onClick={() => void handleDeletePlan(plan)}
+                      >
+                        {deletingPlanId === plan.id ? "Excluindo..." : "Confirmar exclusão"}
+                      </button>
+                      <button
+                        className="secondary-button"
+                        type="button"
+                        disabled={deletingPlanId === plan.id}
+                        onClick={() => {
+                          setConfirmingPlanId(null);
+                          setPlanDeleteError("");
+                        }}
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      className="secondary-button"
+                      type="button"
+                      onClick={() => {
+                        setConfirmingPlanId(plan.id);
+                        setPlanDeleteError("");
+                      }}
+                    >
+                      Excluir
+                    </button>
+                  )}
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {selectedPlan && (
+        <div className="modal-backdrop" role="presentation">
+          <section
+            className="modal-card planner-details-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="planner-details-title"
+          >
+            <header className="modal-header">
+              <div>
+                <p className="wallet-eyebrow">PLANEJAMENTO SALVO</p>
+                <h2 id="planner-details-title">Detalhes do planejamento</h2>
+              </div>
+              <button
+                className="modal-close"
+                type="button"
+                aria-label="Fechar detalhes"
+                onClick={() => setSelectedPlan(null)}
+              >
+                <Icon name="close" size={18} />
+              </button>
+            </header>
+            <p>
+              {formatReferenceDate(selectedPlan.createdAt) ?? "—"} · Aporte planejado:{" "}
+              {formatCurrency(selectedPlan.amount)}
+            </p>
+            <h3>Metas utilizadas</h3>
+            <ul>
+              {plannerClasses.map((item) => (
+                <li key={item.key}>
+                  {item.label}: {formatSharePercentage(selectedPlan.goals[item.key])}
+                </li>
+              ))}
+            </ul>
+            <h3>Distribuição salva</h3>
+            <ul>
+              {plannerClasses.map((item) => (
+                <li key={item.key}>
+                  {item.label}: {formatCurrency(selectedPlan.distribution[item.key])}
+                </li>
+              ))}
+            </ul>
+            <p className="planner-no-portfolio-change">
+              Este registro não cria movimentações nem altera sua carteira.
+            </p>
+          </section>
+        </div>
       )}
     </>
   );
@@ -3478,11 +4227,19 @@ export function Dashboard({
               onSelectAsset={setSelectedAssetTicker}
             />
           ) : (
-            <AllocationPlannerPage
-              assets={displayPortfolio}
-              movementsCount={movements.length}
-              marketStatus={marketStatus}
-            />
+            walletId ? (
+              <AllocationPlannerPage
+                assets={displayPortfolio}
+                movementsCount={movements.length}
+                marketStatus={marketStatus}
+                userId={authStatus.user.id}
+                walletId={walletId}
+              />
+            ) : (
+              <p className="planner-inline-error" role="alert">
+                Não foi possível identificar sua carteira. Atualize a página e tente novamente.
+              </p>
+            )
           )}
         </div>
       </main>

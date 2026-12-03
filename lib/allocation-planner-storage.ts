@@ -1,20 +1,11 @@
 import {
   allocationClassKeys,
-  defaultAllocationGoals,
+  getAllocationGoalTotal,
   type AllocationValues,
 } from "./allocation-planner";
 
 export const allocationGoalsStorageKey = "aportei_metas_alocacao";
 export const latestAllocationPlanStorageKey = "aportei_ultimo_planejamento";
-const storageReadError = "\u0000allocation-storage-read-error";
-const allocationGoalListeners = new Set<() => void>();
-
-export type SavedAllocationPlan = {
-  date: string;
-  amount: number;
-  goals: AllocationValues;
-  distribution: AllocationValues;
-};
 
 function isAllocationValues(value: unknown): value is AllocationValues {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -33,60 +24,24 @@ function isAllocationValues(value: unknown): value is AllocationValues {
   });
 }
 
-export function subscribeToAllocationGoals(listener: () => void) {
-  allocationGoalListeners.add(listener);
-  if (typeof window !== "undefined") {
-    window.addEventListener("storage", handleAllocationGoalsStorage);
-  }
-  return () => {
-    allocationGoalListeners.delete(listener);
-    if (typeof window !== "undefined" && allocationGoalListeners.size === 0) {
-      window.removeEventListener("storage", handleAllocationGoalsStorage);
-    }
-  };
-}
-
-function handleAllocationGoalsStorage(event: StorageEvent) {
-  if (event.key !== allocationGoalsStorageKey && event.key !== null) return;
-  allocationGoalListeners.forEach((listener) => listener());
-}
-
-export function getAllocationGoalsSnapshot() {
+export function readLegacyAllocationGoals():
+  | { status: "missing" | "invalid" }
+  | { status: "valid"; goals: AllocationValues }
+  | { status: "error" } {
   try {
-    return window.localStorage.getItem(allocationGoalsStorageKey) ?? "";
-  } catch {
-    return storageReadError;
-  }
-}
+    const storedGoals = window.localStorage.getItem(allocationGoalsStorageKey);
+    if (storedGoals === null) return { status: "missing" };
 
-export function getAllocationGoalsServerSnapshot() {
-  return "";
-}
-
-export function parseAllocationGoalsSnapshot(snapshot: string):
-  | { ok: true; goals: AllocationValues }
-  | { ok: false; error: string } {
-  if (snapshot === storageReadError) {
-    return {
-      ok: false,
-      error: "Não foi possível carregar suas metas salvas neste navegador.",
-    };
-  }
-  if (!snapshot) {
-    return { ok: true, goals: { ...defaultAllocationGoals } };
-  }
-
-  try {
-    const parsed: unknown = JSON.parse(snapshot);
-    if (!isAllocationValues(parsed)) {
-      return {
-        ok: false,
-        error: "As metas salvas estão inválidas. Revise sua estratégia para continuar.",
-      };
+    const parsed: unknown = JSON.parse(storedGoals);
+    if (
+      !isAllocationValues(parsed) ||
+      Math.abs(getAllocationGoalTotal(parsed) - 100) > 0.000001
+    ) {
+      return { status: "invalid" };
     }
 
     return {
-      ok: true,
+      status: "valid",
       goals: {
         acao: parsed.acao,
         fii: parsed.fii,
@@ -95,38 +50,24 @@ export function parseAllocationGoalsSnapshot(snapshot: string):
       },
     };
   } catch {
-    return {
-      ok: false,
-      error: "Não foi possível carregar suas metas salvas neste navegador.",
-    };
+    return { status: "error" };
   }
 }
 
-export function saveAllocationGoals(goals: AllocationValues):
-  | { ok: true }
-  | { ok: false; error: string } {
+export function removeLegacyAllocationGoals() {
   try {
-    window.localStorage.setItem(allocationGoalsStorageKey, JSON.stringify(goals));
-    allocationGoalListeners.forEach((listener) => listener());
-    return { ok: true };
+    window.localStorage.removeItem(allocationGoalsStorageKey);
+    return true;
   } catch {
-    return {
-      ok: false,
-      error: "Não foi possível salvar as metas neste navegador.",
-    };
+    return false;
   }
 }
 
-export function saveLatestAllocationPlan(plan: SavedAllocationPlan):
-  | { ok: true }
-  | { ok: false; error: string } {
+export function removeLegacyLatestPlan() {
   try {
-    window.localStorage.setItem(latestAllocationPlanStorageKey, JSON.stringify(plan));
-    return { ok: true };
+    window.localStorage.removeItem(latestAllocationPlanStorageKey);
+    return true;
   } catch {
-    return {
-      ok: false,
-      error: "Não foi possível salvar o planejamento neste navegador.",
-    };
+    return false;
   }
 }

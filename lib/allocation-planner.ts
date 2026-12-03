@@ -30,30 +30,38 @@ function allocateWeighted(
   totalCents: number,
   weights: AllocationValues,
 ): AllocationValues {
-  const weightTotal = allocationClassKeys.reduce(
+  const eligibleClasses = allocationClassKeys.filter(
+    (assetClass) => weights[assetClass] > 0,
+  );
+  const weightTotal = eligibleClasses.reduce(
     (total, assetClass) => total + weights[assetClass],
     0,
   );
-  if (totalCents <= 0 || weightTotal <= 0) {
+  if (
+    totalCents <= 0 ||
+    !Number.isFinite(weightTotal) ||
+    weightTotal <= 0
+  ) {
     return { acao: 0, fii: 0, etf: 0, renda_fixa: 0 };
   }
 
-  const result = Object.fromEntries(
-    allocationClassKeys.map((assetClass) => [
-      assetClass,
-      Math.round((totalCents * weights[assetClass]) / weightTotal),
-    ]),
-  ) as AllocationValues;
-  const roundedTotal = allocationClassKeys.reduce(
-    (total, assetClass) => total + result[assetClass],
-    0,
-  );
-  let correction = totalCents - roundedTotal;
+  const result: AllocationValues = {
+    acao: 0,
+    fii: 0,
+    etf: 0,
+    renda_fixa: 0,
+  };
+  let allocatedCents = 0;
+  for (const assetClass of eligibleClasses) {
+    result[assetClass] = Math.floor(
+      totalCents * (weights[assetClass] / weightTotal),
+    );
+    allocatedCents += result[assetClass];
+  }
 
-  for (let index = allocationClassKeys.length - 1; index >= 0; index -= 1) {
-    const assetClass = allocationClassKeys[index];
-    if (weights[assetClass] <= 0) continue;
-
+  let correction = totalCents - allocatedCents;
+  for (let index = eligibleClasses.length - 1; index >= 0; index -= 1) {
+    const assetClass = eligibleClasses[index];
     if (correction >= 0) {
       result[assetClass] += correction;
       correction = 0;
@@ -65,14 +73,13 @@ function allocateWeighted(
     correction += adjustment;
     if (correction === 0) break;
   }
-
   if (correction !== 0) {
     throw new Error("Não foi possível ajustar o arredondamento da simulação.");
   }
   return result;
 }
 
-export function calculateDistribution(
+export function calcularDistribuicaoAporte(
   contribution: number,
   currentValues: AllocationValues,
   goals: AllocationValues,
@@ -125,6 +132,9 @@ export function calculateDistribution(
     (total, assetClass) => total + currentCents[assetClass],
     0,
   );
+  if (!Number.isSafeInteger(currentTotalCents)) {
+    throw new RangeError("Os valores atuais da carteira são inválidos.");
+  }
   const projectedTotalCents = currentTotalCents + contributionCents;
   if (!Number.isSafeInteger(projectedTotalCents)) {
     throw new RangeError("O patrimônio projetado excede o limite de cálculo.");
@@ -143,6 +153,9 @@ export function calculateDistribution(
     (total, assetClass) => total + deficits[assetClass],
     0,
   );
+  if (!Number.isSafeInteger(totalDeficitCents)) {
+    throw new RangeError("Os déficits da carteira excedem o limite de cálculo.");
+  }
 
   let allocationCents: AllocationValues;
   if (totalDeficitCents >= contributionCents) {
@@ -163,14 +176,25 @@ export function calculateDistribution(
     0,
   );
   const finalCorrection = contributionCents - allocationTotalCents;
-  if (finalCorrection !== 0) {
-    const lastEligibleClass = [...allocationClassKeys]
-      .reverse()
-      .find((assetClass) => goals[assetClass] > 0);
-    if (!lastEligibleClass || allocationCents[lastEligibleClass] + finalCorrection < 0) {
-      throw new Error("Não foi possível ajustar o total da simulação.");
-    }
-    allocationCents[lastEligibleClass] += finalCorrection;
+  const lastEligibleClass = [...allocationClassKeys]
+    .reverse()
+    .find((assetClass) => goals[assetClass] > 0);
+  if (
+    !lastEligibleClass ||
+    allocationCents[lastEligibleClass] + finalCorrection < 0
+  ) {
+    throw new Error("Não foi possível ajustar o total da simulação.");
+  }
+  allocationCents[lastEligibleClass] += finalCorrection;
+
+  if (
+    allocationClassKeys.some(
+      (assetClass) =>
+        !Number.isSafeInteger(allocationCents[assetClass]) ||
+        allocationCents[assetClass] < 0,
+    )
+  ) {
+    throw new Error("A distribuição calculada não é válida.");
   }
 
   return Object.fromEntries(
@@ -180,3 +204,5 @@ export function calculateDistribution(
     ]),
   ) as AllocationValues;
 }
+
+export const calculateDistribution = calcularDistribuicaoAporte;
