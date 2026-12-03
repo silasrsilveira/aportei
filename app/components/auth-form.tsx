@@ -57,6 +57,7 @@ export function AuthForm({ mode }: AuthFormProps) {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [successMessage, setSuccessMessage] = useState("");
+  const [acceptedTerms, setAcceptedTerms] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -121,6 +122,12 @@ export function AuthForm({ mode }: AuthFormProps) {
     }
     if (isSignup && password !== confirmPassword) {
       setErrorMessage("A confirmação de senha não corresponde.");
+      return;
+    }
+    if (isSignup && !acceptedTerms) {
+      setErrorMessage(
+        "Você precisa aceitar os Termos de Uso e a Política de Privacidade para criar sua conta.",
+      );
       return;
     }
 
@@ -259,6 +266,28 @@ export function AuthForm({ mode }: AuthFormProps) {
                     value={confirmPassword}
                   />
                 </label>
+              )}
+
+              {isSignup && (
+                <div className={`auth-acceptance${errorMessage && acceptedTerms === false ? " has-error" : ""}`}>
+                  <input
+                    checked={acceptedTerms}
+                    id="accept-terms"
+                    onChange={(event) => setAcceptedTerms(event.target.checked)}
+                    type="checkbox"
+                  />
+                  <label htmlFor="accept-terms">
+                    Li e concordo com os{" "}
+                    <a href="/termos" rel="noopener noreferrer" target="_blank">
+                      Termos de Uso
+                    </a>{" "}
+                    e a{" "}
+                    <a href="/privacidade" rel="noopener noreferrer" target="_blank">
+                      Política de Privacidade
+                    </a>
+                    .
+                  </label>
+                </div>
               )}
 
               <button className="auth-submit" disabled={isSubmitting} type="submit">
