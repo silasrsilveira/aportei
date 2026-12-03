@@ -4,12 +4,19 @@ import {
   Fragment,
   useCallback,
   useEffect,
+  useRef,
   useState,
   type FormEvent,
   type ReactNode,
 } from "react";
 import { useRouter } from "next/navigation";
 import type { User } from "@supabase/supabase-js";
+import {
+  normalizeMarketNumber,
+  parseMarketFundamentals,
+  type MarketFundamentals,
+  type MarketQuoteResult,
+} from "@/lib/market-data";
 import { getSupabaseClient } from "@/lib/supabase/client";
 
 type IconName =
@@ -144,6 +151,13 @@ type PortfolioAsset = {
   price: number | null;
 };
 
+type DisplayAsset = PortfolioAsset & {
+  fundamentals?: MarketFundamentals;
+  referenceDate: string | null;
+  quoteError: string | null;
+  quoteLoading: boolean;
+};
+
 const initialAssets: PortfolioAsset[] = [
   { ticker: "PETR4", name: "Petrobras", assetClass: "Ação", quantity: 120, average: 34.8, price: 38.42 },
   { ticker: "BBAS3", name: "Banco do Brasil", assetClass: "Ação", quantity: 200, average: 25.1, price: 28.76 },
@@ -159,11 +173,113 @@ const currencyFormatter = new Intl.NumberFormat("pt-BR", {
 });
 
 function formatCurrency(value: number) {
-  return currencyFormatter.format(value);
+  return Number.isFinite(value) ? currencyFormatter.format(value) : "—";
+}
+
+function formatSignedCurrency(value: number | null) {
+  if (value === null || !Number.isFinite(value)) return "—";
+  return `${value >= 0 ? "+" : "−"}${formatCurrency(Math.abs(value))}`;
 }
 
 function formatQuantity(value: number) {
-  return new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 8 }).format(value);
+  return Number.isFinite(value)
+    ? new Intl.NumberFormat("pt-BR", { maximumFractionDigits: 8 }).format(value)
+    : "—";
+}
+
+function formatPercentage(value: number | null) {
+  if (value === null || !Number.isFinite(value)) return "—";
+  const formatted = new Intl.NumberFormat("pt-BR", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value);
+  return `${value > 0 ? "+" : ""}${formatted}%`;
+}
+
+function formatReferenceDate(value: string | null) {
+  if (!value) return null;
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (dateOnly) {
+    const [, year, month, day] = dateOnly;
+    const date = new Date(Number(year), Number(month) - 1, Number(day));
+    if (
+      date.getFullYear() !== Number(year) ||
+      date.getMonth() !== Number(month) - 1 ||
+      date.getDate() !== Number(day)
+    ) {
+      return null;
+    }
+    return date.toLocaleDateString("pt-BR");
+  }
+
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toLocaleDateString("pt-BR") : null;
+}
+
+function formatCompactCurrency(value: number | null) {
+  if (value === null || !Number.isFinite(value)) return "—";
+  return new Intl.NumberFormat("pt-BR", {
+    style: "currency",
+    currency: "BRL",
+    notation: "compact",
+    maximumFractionDigits: 2,
+  }).format(value);
+}
+
+function formatRatio(value: number | null) {
+  if (value === null || !Number.isFinite(value)) return "—";
+  return new Intl.NumberFormat("pt-BR", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value);
+}
+
+function formatIndicatorPercentage(value: number | null) {
+  if (value === null || !Number.isFinite(value)) return "—";
+  return `${new Intl.NumberFormat("pt-BR", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value)}%`;
+}
+
+async function fetchMarketQuote(ticker: string): Promise<MarketQuoteResult> {
+  try {
+    const response = await fetch(
+      `/api/market/fundamentals/${encodeURIComponent(ticker)}`,
+      { headers: { Accept: "application/json" } },
+    );
+
+    if (response.status === 404) {
+      return { status: "error", message: "Ativo não encontrado" };
+    }
+    if (response.status === 429) {
+      return {
+        status: "error",
+        message: "Limite diário de consultas atingido",
+      };
+    }
+    if (!response.ok) {
+      return {
+        status: "error",
+        message: "Cotação temporariamente indisponível",
+      };
+    }
+
+    const payload: unknown = await response.json();
+    const data = parseMarketFundamentals(payload);
+    if (!data) {
+      return {
+        status: "error",
+        message: "Cotação temporariamente indisponível",
+      };
+    }
+    return { status: "available", data };
+  } catch {
+    return {
+      status: "error",
+      message: "Cotação temporariamente indisponível",
+    };
+  }
 }
 
 function parseNumericInput(value: string) {
@@ -447,6 +563,7 @@ function MetricCard({
   icon,
   iconClass,
   trend,
+  loading = false,
 }: {
   label: string;
   value: string;
@@ -454,6 +571,7 @@ function MetricCard({
   icon: IconName;
   iconClass: string;
   trend?: string;
+  loading?: boolean;
 }) {
   return (
     <article className="metric-card">
@@ -462,7 +580,9 @@ function MetricCard({
         {trend && <span className="metric-trend">{trend}</span>}
       </div>
       <p className="metric-label">{label}</p>
-      <p className="metric-value">{value}</p>
+      <p className="metric-value">
+        {loading ? <span className="metric-market-skeleton" aria-label="Carregando dados de mercado" /> : value}
+      </p>
       <p className="metric-note">{note}</p>
     </article>
   );
@@ -845,15 +965,158 @@ function AllocationCard({ isDemonstration }: { isDemonstration: boolean }) {
   );
 }
 
+function AssetDetailsModal({
+  asset,
+  onClose,
+}: {
+  asset: DisplayAsset;
+  onClose: () => void;
+}) {
+  useModalDismiss(onClose);
+  const fundamentals = asset.fundamentals;
+  const indicatorValue = (
+    value: number | null,
+    formatter: (value: number | null) => string,
+  ): ReactNode =>
+    value === null && asset.quoteLoading ? (
+      <span className="market-skeleton" aria-label="Carregando indicador" />
+    ) : (
+      formatter(value)
+    );
+  const indicators: [string, ReactNode][] = [
+    ["P/L", indicatorValue(normalizeMarketNumber(fundamentals?.pl), formatRatio)],
+    ["P/VP", indicatorValue(normalizeMarketNumber(fundamentals?.pvp), formatRatio)],
+    [
+      "ROE",
+      indicatorValue(
+        normalizeMarketNumber(fundamentals?.roe),
+        formatIndicatorPercentage,
+      ),
+    ],
+    [
+      "ROIC",
+      indicatorValue(
+        normalizeMarketNumber(fundamentals?.roic),
+        formatIndicatorPercentage,
+      ),
+    ],
+    [
+      "Dividend Yield",
+      indicatorValue(
+        normalizeMarketNumber(fundamentals?.dividend_yield),
+        formatIndicatorPercentage,
+      ),
+    ],
+    [
+      "Margem líquida",
+      indicatorValue(
+        normalizeMarketNumber(fundamentals?.net_margin),
+        formatIndicatorPercentage,
+      ),
+    ],
+    [
+      "Margem EBITDA",
+      indicatorValue(
+        normalizeMarketNumber(fundamentals?.ebitda_margin),
+        formatIndicatorPercentage,
+      ),
+    ],
+    [
+      "Valor de mercado",
+      indicatorValue(
+        normalizeMarketNumber(fundamentals?.market_cap),
+        formatCompactCurrency,
+      ),
+    ],
+  ];
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <section
+        className="investment-modal asset-details-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="asset-details-title"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <header className="modal-header">
+          <div>
+            <span className="modal-kicker">DETALHES DO ATIVO</span>
+            <h2 id="asset-details-title">{asset.ticker}</h2>
+            <p>{asset.name || asset.assetClass}</p>
+          </div>
+          <button
+            className="modal-close"
+            type="button"
+            onClick={onClose}
+            aria-label="Fechar detalhes do ativo"
+          >
+            <Icon name="close" size={19} />
+          </button>
+        </header>
+
+        <div className="asset-quote-summary">
+          <span>Cotação atual</span>
+          <strong>
+            {asset.quoteLoading && asset.price === null
+              ? <span className="market-skeleton" aria-label="Carregando cotação" />
+              : asset.price === null
+                ? "—"
+                : formatCurrency(asset.price)}
+          </strong>
+          <small>
+            Data de referência: {asset.quoteLoading
+              ? "Carregando..."
+              : formatReferenceDate(asset.referenceDate) ?? "—"}
+          </small>
+        </div>
+        {asset.quoteError && (
+          <p className="asset-quote-error" role="status">{asset.quoteError}</p>
+        )}
+
+        <dl className="market-indicator-grid">
+          {indicators.map(([label, value]) => (
+            <div className="market-indicator" key={label}>
+              <dt>{label}</dt>
+              <dd>{value}</dd>
+            </div>
+          ))}
+        </dl>
+        <p className="market-disclaimer">
+          Indicadores fundamentalistas são informações para análise e não constituem
+          recomendação de compra ou venda.
+        </p>
+      </section>
+    </div>
+  );
+}
+
 function PortfolioTable({
   assets,
   movementsCount,
   onShowMovements,
+  onSelectAsset,
 }: {
-  assets: PortfolioAsset[];
+  assets: DisplayAsset[];
   movementsCount: number;
   onShowMovements: () => void;
+  onSelectAsset: (ticker: string) => void;
 }) {
+  const referenceDates = [
+    ...new Set(
+      assets
+        .map((asset) => formatReferenceDate(asset.referenceDate))
+        .filter((date): date is string => date !== null),
+    ),
+  ];
+  const referenceText = assets.some((asset) => asset.quoteLoading)
+    ? "Carregando data de referência..."
+    : referenceDates.length > 1
+      ? "Datas de referência podem variar por ativo."
+      : referenceDates.length === 1
+        ? `Dados de mercado com referência em ${referenceDates[0]}.`
+        : "Data de referência indisponível.";
+
   return (
     <section className="panel portfolio-panel" id="portfolio" aria-labelledby="portfolio-title">
       <SectionHeading
@@ -868,49 +1131,105 @@ function PortfolioTable({
           </button>
         }
       />
+      <p className="market-reference">{referenceText}</p>
       <div className="table-scroll">
         <table>
           <thead>
             <tr>
               <th>Ativo</th>
+              <th>Classe</th>
               <th>Quantidade</th>
               <th>Preço médio</th>
               <th>Cotação atual</th>
               <th>Rentabilidade</th>
+              <th>Resultado não realizado</th>
               <th className="align-right">Valor atual</th>
             </tr>
           </thead>
           <tbody>
             {assets.map((asset, index) => {
               const performance =
-                asset.price === null
+                asset.price === null || !Number.isFinite(asset.average) || asset.average <= 0
                   ? null
                   : ((asset.price - asset.average) / asset.average) * 100;
-              const formattedPerformance =
-                performance === null
-                  ? "—"
-                  : `${performance >= 0 ? "+" : ""}${performance.toFixed(2).replace(".", ",")}%`;
+              const marketValue =
+                asset.price !== null && Number.isFinite(asset.quantity * asset.price)
+                  ? asset.quantity * asset.price
+                  : null;
+              const costValue =
+                Number.isFinite(asset.quantity * asset.average)
+                  ? asset.quantity * asset.average
+                  : null;
+              const unrealizedResult =
+                marketValue !== null && costValue !== null
+                  ? marketValue - costValue
+                  : null;
 
               return (
-              <tr key={asset.ticker}>
-                <td>
-                  <div className="asset-name">
-                    <span className={`asset-logo asset-logo-${index}`}>{asset.ticker.slice(0, 1)}</span>
-                    <span><strong>{asset.ticker}</strong><small>{asset.name || asset.assetClass}</small></span>
-                  </div>
-                </td>
-                <td>{formatQuantity(asset.quantity)}</td>
-                <td>{formatCurrency(asset.average)}</td>
-                <td>{asset.price === null ? "—" : formatCurrency(asset.price)}</td>
-                <td>
-                  <span className={performance === null ? "" : performance >= 0 ? "positive-return" : "negative-return"}>
-                    {formattedPerformance}
-                  </span>
-                </td>
-                <td className="align-right value-cell">
-                  {asset.price === null ? "—" : formatCurrency(asset.quantity * asset.price)}
-                </td>
-              </tr>
+                <tr key={asset.ticker}>
+                  <td>
+                    <div className="asset-name">
+                      <span className={`asset-logo asset-logo-${index % 6}`}>{asset.ticker.slice(0, 1)}</span>
+                      <span>
+                        <button
+                          className="asset-ticker-button"
+                          type="button"
+                          onClick={() => onSelectAsset(asset.ticker)}
+                        >
+                          {asset.ticker}
+                        </button>
+                        <small>{asset.name || asset.assetClass}</small>
+                      </span>
+                    </div>
+                  </td>
+                  <td>{asset.assetClass}</td>
+                  <td>{formatQuantity(asset.quantity)}</td>
+                  <td>{formatCurrency(asset.average)}</td>
+                  <td>
+                    {asset.quoteLoading && asset.price === null ? (
+                      <span className="market-skeleton" aria-label="Carregando cotação" />
+                    ) : asset.price === null ? (
+                      <span>
+                        —{asset.quoteError && <small className="market-row-error">{asset.quoteError}</small>}
+                      </span>
+                    ) : (
+                      formatCurrency(asset.price)
+                    )}
+                  </td>
+                  <td>
+                    <span className={
+                      performance === null
+                        ? ""
+                        : performance >= 0
+                          ? "positive-return"
+                          : "negative-return"
+                    }>
+                      {asset.quoteLoading
+                        ? <span className="market-skeleton" aria-label="Carregando rentabilidade" />
+                        : formatPercentage(performance)}
+                    </span>
+                  </td>
+                  <td>
+                    <span className={
+                      unrealizedResult === null
+                        ? ""
+                        : unrealizedResult >= 0
+                          ? "positive-return"
+                          : "negative-return"
+                    }>
+                      {asset.quoteLoading
+                        ? <span className="market-skeleton" aria-label="Carregando resultado" />
+                        : formatSignedCurrency(unrealizedResult)}
+                    </span>
+                  </td>
+                  <td className="align-right value-cell">
+                    {asset.quoteLoading
+                      ? <span className="market-skeleton" aria-label="Carregando valor atual" />
+                      : marketValue === null
+                        ? "—"
+                        : formatCurrency(marketValue)}
+                  </td>
+                </tr>
               );
             })}
           </tbody>
@@ -1128,15 +1447,21 @@ export function Dashboard() {
   const [walletId, setWalletId] = useState<string | null>(null);
   const [movements, setMovements] = useState<InvestmentMovement[]>([]);
   const [portfolioStatus, setPortfolioStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [marketStatus, setMarketStatus] = useState<"idle" | "loading" | "ready">("idle");
+  const [marketQuotes, setMarketQuotes] = useState<Record<string, MarketQuoteResult>>({});
   const [portfolioError, setPortfolioError] = useState("");
   const [portfolioNotice, setPortfolioNotice] = useState("");
   const [reloadPortfolioKey, setReloadPortfolioKey] = useState(0);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [toast, setToast] = useState<InvestmentDetails | null>(null);
+  const [selectedAssetTicker, setSelectedAssetTicker] = useState<string | null>(null);
+  const marketQuoteResultsRef = useRef(new Map<string, MarketQuoteResult>());
+  const marketQuoteRequestsRef = useRef(new Map<string, Promise<MarketQuoteResult>>());
 
   const closeModal = useCallback(() => setIsModalOpen(false), []);
   const closeHistory = useCallback(() => setIsHistoryOpen(false), []);
+  const closeAssetDetails = useCallback(() => setSelectedAssetTicker(null), []);
 
   useEffect(() => {
     let active = true;
@@ -1256,6 +1581,75 @@ export function Dashboard() {
       active = false;
     };
   }, [authenticatedUserId, reloadPortfolioKey]);
+
+  useEffect(() => {
+    if (portfolioStatus !== "ready") return;
+
+    const { portfolio: realPortfolio } = recalculatePortfolio(movements);
+    const tickers = [
+      ...new Set(
+        realPortfolio
+          .map((asset) => asset.ticker.trim().toUpperCase())
+          .filter(Boolean),
+      ),
+    ];
+
+    if (movements.length === 0 || tickers.length === 0) return;
+
+    let active = true;
+
+    void Promise.resolve().then(async () => {
+      if (!active) return;
+
+      for (const ticker of tickers) {
+        if (
+          marketQuoteResultsRef.current.has(ticker) ||
+          marketQuoteRequestsRef.current.has(ticker)
+        ) {
+          continue;
+        }
+
+        const request = fetchMarketQuote(ticker).then((result) => {
+          marketQuoteResultsRef.current.set(ticker, result);
+          return result;
+        });
+        marketQuoteRequestsRef.current.set(ticker, request);
+      }
+
+      setMarketStatus(
+        tickers.some((ticker) => !marketQuoteResultsRef.current.has(ticker))
+          ? "loading"
+          : "ready",
+      );
+      const settledResults = await Promise.allSettled(
+        tickers.map(async (ticker) => ({
+          ticker,
+          result:
+            marketQuoteResultsRef.current.get(ticker) ??
+            (await marketQuoteRequestsRef.current.get(ticker)!),
+        })),
+      );
+      if (!active) return;
+
+      const updates: Record<string, MarketQuoteResult> = {};
+      settledResults.forEach((settled, index) => {
+        const ticker = tickers[index];
+        updates[ticker] =
+          settled.status === "fulfilled"
+            ? settled.value.result
+            : {
+                status: "error",
+                message: "Cotação temporariamente indisponível",
+              };
+      });
+      setMarketQuotes((current) => ({ ...current, ...updates }));
+      setMarketStatus("ready");
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [movements, portfolioStatus]);
 
   async function signOut() {
     setIsSigningOut(true);
@@ -1394,10 +1788,53 @@ export function Dashboard() {
     portfolioStatus === "ready" && isDemonstration
       ? initialAssets
       : recalculatedPortfolio.portfolio;
+  const displayPortfolio: DisplayAsset[] = portfolio.map((asset) => {
+    const result = isDemonstration ? undefined : marketQuotes[asset.ticker.toUpperCase()];
+    const fundamentals = result?.status === "available" ? result.data : undefined;
+    const price = isDemonstration
+      ? asset.price
+      : normalizeMarketNumber(fundamentals?.close_price);
+    return {
+      ...asset,
+      name: fundamentals?.corporate_name?.trim() || asset.name,
+      price,
+      referenceDate: fundamentals?.reference_date ?? null,
+      fundamentals,
+      quoteLoading: !isDemonstration && result === undefined,
+      quoteError:
+        result?.status === "error"
+          ? result.message
+          : result?.status === "available" && price === null
+            ? "Cotação temporariamente indisponível"
+            : null,
+    };
+  });
   const totalInvested = portfolio.reduce(
     (total, asset) => total + asset.quantity * asset.average,
     0,
   );
+  const quotedAssets = isDemonstration
+    ? []
+    : displayPortfolio.filter(
+        (asset): asset is DisplayAsset & { price: number } =>
+          asset.price !== null && Number.isFinite(asset.price),
+      );
+  const quotedCost = quotedAssets.reduce(
+    (total, asset) => total + asset.quantity * asset.average,
+    0,
+  );
+  const currentMarketValue = quotedAssets.reduce(
+    (total, asset) => total + asset.quantity * asset.price,
+    0,
+  );
+  const totalMarketReturn =
+    quotedCost > 0
+      ? ((currentMarketValue - quotedCost) / quotedCost) * 100
+      : null;
+  const missingQuoteCount = isDemonstration
+    ? 0
+    : displayPortfolio.filter((asset) => asset.price === null || !Number.isFinite(asset.price)).length;
+  const marketFieldsLoading = displayPortfolio.some((asset) => asset.quoteLoading);
   if (authStatus.status === "loading" || authStatus.status === "unauthenticated") {
     return (
       <main className="auth-page dashboard-auth-loading">
@@ -1509,15 +1946,35 @@ export function Dashboard() {
           {portfolioNotice && (
             <p className="portfolio-sync-notice" role="status">{portfolioNotice}</p>
           )}
+          {!isDemonstration &&
+            marketStatus === "ready" &&
+            !marketFieldsLoading &&
+            missingQuoteCount > 0 && (
+            <p className="market-warning" role="status">
+              Alguns ativos estão sem cotação atualizada. {missingQuoteCount}{" "}
+              {missingQuoteCount === 1 ? "ativo sem cotação." : "ativos sem cotação."}
+            </p>
+          )}
 
           <section className="metrics-grid" aria-label="Resumo da carteira">
             <MetricCard
               label="Patrimônio total"
-              value={isDemonstration ? "R$ 127.450,80" : "—"}
-              note={isDemonstration ? <><span className="mini-trend">↗ 8,2%</span> vs. mês anterior</> : "Aguardando cotações de mercado"}
+              value={
+                isDemonstration
+                  ? "R$ 127.450,80"
+                  : quotedAssets.length > 0
+                    ? formatCurrency(currentMarketValue)
+                    : "—"
+              }
+              note={
+                isDemonstration
+                  ? <><span className="mini-trend">↗ 8,2%</span> vs. mês anterior</>
+                  : "Soma dos ativos com cotação disponível"
+              }
               icon="wallet"
               iconClass="metric-icon-green"
               trend={isDemonstration ? "↗ 17,47%" : undefined}
+              loading={!isDemonstration && marketFieldsLoading}
             />
             <MetricCard
               label="Total investido"
@@ -1528,11 +1985,16 @@ export function Dashboard() {
             />
             <MetricCard
               label="Rentabilidade"
-              value={isDemonstration ? "+17,47%" : "—"}
-              note={isDemonstration ? "Acima do CDI no período" : "Indisponível sem cotações"}
+              value={isDemonstration ? "+17,47%" : formatPercentage(totalMarketReturn)}
+              note={
+                isDemonstration
+                  ? "Acima do CDI no período"
+                  : "Sobre ativos com cotação disponível"
+              }
               icon="overview"
               iconClass="metric-icon-purple"
               trend={isDemonstration ? "↗ 2,4%" : undefined}
+              loading={!isDemonstration && marketFieldsLoading}
             />
             <MetricCard
               label="Proventos acumulados"
@@ -1571,15 +2033,27 @@ export function Dashboard() {
           </div>
 
           <PortfolioTable
-            assets={portfolio}
+            assets={displayPortfolio}
             movementsCount={movements.length}
             onShowMovements={() => setIsHistoryOpen(true)}
+            onSelectAsset={setSelectedAssetTicker}
           />
           <NextContributionCard isDemonstration={isDemonstration} />
           <footer className="dashboard-footer">Seus dados são privados e estão sempre sob seu controle. <span>APORTEI <b>·</b> 2026</span></footer>
         </div>
       </main>
       {isModalOpen && <InvestmentModal onClose={closeModal} onSubmit={registerInvestment} />}
+      {selectedAssetTicker && (() => {
+        const selectedAsset = displayPortfolio.find(
+          (asset) => asset.ticker === selectedAssetTicker,
+        );
+        return selectedAsset ? (
+          <AssetDetailsModal
+            asset={selectedAsset}
+            onClose={closeAssetDetails}
+          />
+        ) : null;
+      })()}
       {isHistoryOpen && (
         <MovementHistoryModal
           movements={movements}
