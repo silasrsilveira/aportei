@@ -2007,9 +2007,505 @@ function mapDatabasePlan(row: {
   return { id: row.id, amount, goals, distribution, createdAt: row.created_at };
 }
 
+function parseAssetGoalInput(value: string): number | null {
+  const normalized = value.trim().replace(",", ".");
+  if (!normalized) return null;
+  if (!/^(?:\d{1,2}(?:\.\d{0,2})?|100(?:\.0{0,2})?)$/.test(normalized)) {
+    return Number.NaN;
+  }
+  const parsed = Number(normalized);
+  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 100
+    ? parsed
+    : Number.NaN;
+}
+
+const assetClassGoalKey: Record<AssetClass, AllocationClass> = {
+  "Ação": "acao",
+  FII: "fii",
+  ETF: "etf",
+  "Renda Fixa": "renda_fixa",
+};
+
+const assetClassDisplayName: Record<AllocationClass, string> = {
+  acao: "Ações",
+  fii: "FIIs",
+  etf: "ETFs",
+  renda_fixa: "Renda Fixa",
+};
+
+function AssetGoalsSection({
+  assets,
+  currentMarketValue,
+  userId,
+  walletId,
+}: {
+  assets: DisplayAsset[];
+  currentMarketValue: number;
+  userId: string;
+  walletId: string;
+}) {
+  const [classGoals, setClassGoals] = useState<
+    Partial<Record<AllocationClass, number>>
+  >({});
+  const [classGoalsExist, setClassGoalsExist] = useState(false);
+  const [assetGoals, setAssetGoals] = useState<Record<string, number>>({});
+  const [goalInputs, setGoalInputs] = useState<Record<string, string>>({});
+  const [loadStatus, setLoadStatus] = useState<"loading" | "ready" | "error">(
+    "loading",
+  );
+  const [loadError, setLoadError] = useState("");
+  const [saveError, setSaveError] = useState("");
+  const [saveSuccess, setSaveSuccess] = useState("");
+  const [isSaving, setIsSaving] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void Promise.resolve()
+      .then(async () => {
+        const supabase = getSupabaseClient();
+        const [classResult, assetResult] = await Promise.all([
+          supabase
+            .from("metas_alocacao")
+            .select("classe, percentual")
+            .eq("user_id", userId)
+            .eq("carteira_id", walletId),
+          supabase
+            .from("metas_ativos")
+            .select("ticker, percentual")
+            .eq("user_id", userId)
+            .eq("carteira_id", walletId),
+        ]);
+        if (!active) return;
+        if (classResult.error || assetResult.error) {
+          setLoadStatus("error");
+          setLoadError("Não foi possível carregar as metas da carteira.");
+          return;
+        }
+
+        const mappedClassGoals: Partial<Record<AllocationClass, number>> = {};
+        for (const row of (classResult.data ?? []) as {
+          classe: string;
+          percentual: number | string;
+        }[]) {
+          const key = allocationClassByDatabaseKey[row.classe];
+          const percentage = Number(row.percentual);
+          if (
+            !key ||
+            !Number.isFinite(percentage) ||
+            percentage < 0 ||
+            percentage > 100
+          ) {
+            setLoadStatus("error");
+            setLoadError("Não foi possível interpretar as metas por classe.");
+            return;
+          }
+          mappedClassGoals[key] = percentage;
+        }
+
+        const mappedAssetGoals: Record<string, number> = {};
+        for (const row of (assetResult.data ?? []) as {
+          ticker: string;
+          percentual: number | string;
+        }[]) {
+          const ticker = row.ticker.trim().toUpperCase();
+          const percentage = Number(row.percentual);
+          if (
+            !ticker ||
+            !Number.isFinite(percentage) ||
+            percentage < 0 ||
+            percentage > 100
+          ) {
+            setLoadStatus("error");
+            setLoadError("Não foi possível interpretar as metas por ativo.");
+            return;
+          }
+          mappedAssetGoals[ticker] = percentage;
+        }
+
+        setClassGoals(mappedClassGoals);
+        setClassGoalsExist((classResult.data ?? []).length > 0);
+        setAssetGoals(mappedAssetGoals);
+        setGoalInputs(
+          Object.fromEntries(
+            Object.entries(mappedAssetGoals).map(([ticker, percentage]) => [
+              ticker,
+              String(percentage),
+            ]),
+          ),
+        );
+        setLoadStatus("ready");
+      })
+      .catch(() => {
+        if (!active) return;
+        setLoadStatus("error");
+        setLoadError("Não foi possível carregar as metas da carteira.");
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [userId, walletId]);
+
+  const currentAssets = assets.filter((asset) => asset.quantity > 0);
+  const heldClasses = [...new Set(currentAssets.map((asset) => asset.assetClass))];
+  const hasMissingClassGoals = heldClasses.some(
+    (assetClass) => classGoals[assetClassGoalKey[assetClass]] === undefined,
+  );
+  const invalidAssetGoal = currentAssets.some((asset) => {
+    const parsed = parseAssetGoalInput(goalInputs[asset.ticker] ?? "");
+    return Number.isNaN(parsed);
+  });
+
+  const classTotals = new Map<AllocationClass, number>();
+  for (const asset of currentAssets) {
+    const key = assetClassGoalKey[asset.assetClass];
+    const parsed = parseAssetGoalInput(goalInputs[asset.ticker] ?? "");
+    if (parsed !== null && Number.isFinite(parsed)) {
+      classTotals.set(key, (classTotals.get(key) ?? 0) + parsed);
+    }
+  }
+  const exceededClass = heldClasses
+    .map((assetClass) => {
+      const key = assetClassGoalKey[assetClass];
+      const target = classGoals[key];
+      const total = classTotals.get(key) ?? 0;
+      return target !== undefined && total > target + 0.000001
+        ? { key, target, total }
+        : null;
+    })
+    .find((item) => item !== null);
+  const hasUnsavedChanges = currentAssets.some((asset) => {
+    const currentGoal = parseAssetGoalInput(goalInputs[asset.ticker] ?? "");
+    const savedGoal = assetGoals[asset.ticker.toUpperCase()];
+    if (Number.isNaN(currentGoal)) return true;
+    return currentGoal !== (savedGoal === undefined ? null : savedGoal);
+  });
+  const canSave =
+    loadStatus === "ready" &&
+    classGoalsExist &&
+    !hasMissingClassGoals &&
+    !invalidAssetGoal &&
+    !exceededClass &&
+    hasUnsavedChanges &&
+    !isSaving;
+
+  async function handleSaveAssetGoals() {
+    if (!canSave) return;
+    setIsSaving(true);
+    setSaveError("");
+    setSaveSuccess("");
+
+    const records = currentAssets.flatMap((asset) => {
+      const parsed = parseAssetGoalInput(goalInputs[asset.ticker] ?? "");
+      return parsed === null
+        ? []
+        : [{
+            user_id: userId,
+            carteira_id: walletId,
+            ticker: asset.ticker.trim().toUpperCase(),
+            percentual: parsed,
+          }];
+    });
+    const tickersToClear = currentAssets
+      .filter(
+        (asset) =>
+          (goalInputs[asset.ticker] ?? "").trim() === "" &&
+          assetGoals[asset.ticker.toUpperCase()] !== undefined,
+      )
+      .map((asset) => asset.ticker.trim().toUpperCase());
+
+    try {
+      const supabase = getSupabaseClient();
+      if (records.length > 0) {
+        const { error } = await supabase
+          .from("metas_ativos")
+          .upsert(records, { onConflict: "carteira_id,ticker" });
+        if (error) {
+          setSaveError("Não foi possível salvar as metas por ativo. Tente novamente.");
+          return;
+        }
+      }
+      if (tickersToClear.length > 0) {
+        const { error } = await supabase
+          .from("metas_ativos")
+          .delete()
+          .eq("user_id", userId)
+          .eq("carteira_id", walletId)
+          .in("ticker", tickersToClear);
+        if (error) {
+          setSaveError(
+            "Algumas metas foram salvas, mas não foi possível remover as metas apagadas. Tente salvar novamente.",
+          );
+          return;
+        }
+      }
+
+      const updatedGoals = Object.fromEntries(
+        records.map((record) => [record.ticker, record.percentual]),
+      );
+      setAssetGoals(updatedGoals);
+      setGoalInputs(
+        Object.fromEntries(
+          Object.entries(updatedGoals).map(([ticker, percentage]) => [
+            ticker,
+            String(percentage),
+          ]),
+        ),
+      );
+      setSaveSuccess("Metas por ativo salvas com sucesso.");
+    } catch {
+      setSaveError("Não foi possível salvar as metas por ativo. Tente novamente.");
+    } finally {
+      setIsSaving(false);
+    }
+  }
+
+  return (
+    <section className="panel wallet-asset-goals-panel" aria-labelledby="asset-goals-title">
+      <div className="wallet-section-heading">
+        <div>
+          <h2 id="asset-goals-title">Metas por ativo</h2>
+          <p>Defina quanto cada ativo deve representar na sua estratégia.</p>
+        </div>
+      </div>
+      <p className="wallet-asset-goals-notice" role="note">
+        As metas são definidas por você e servem apenas para acompanhamento e simulações.
+      </p>
+      {loadStatus === "loading" && (
+        <p className="wallet-asset-goals-feedback" role="status">
+          Carregando metas...
+        </p>
+      )}
+      {loadError && (
+        <p className="wallet-asset-goals-error" role="alert">{loadError}</p>
+      )}
+      {loadStatus === "ready" && !classGoalsExist && (
+        <div className="wallet-asset-goals-empty">
+          <p>Defina primeiro suas metas por classe.</p>
+          <Link className="secondary-button" href="/planejar-aporte">
+            Definir minha estratégia
+          </Link>
+        </div>
+      )}
+      {loadStatus === "ready" && classGoalsExist && (
+        <>
+          {currentAssets.length === 0 ? (
+            <p className="wallet-asset-goals-feedback">
+              Não há ativos em carteira para configurar metas.
+            </p>
+          ) : (
+            <>
+              <div className="wallet-asset-goals-table-wrap">
+                <table className="wallet-asset-goals-table">
+                  <thead>
+                    <tr>
+                      <th>Ativo</th>
+                      <th>Classe</th>
+                      <th className="align-right">Peso atual</th>
+                      <th>Minha meta</th>
+                      <th className="align-right">Diferença</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {currentAssets.map((asset) => {
+                      const ticker = asset.ticker.trim().toUpperCase();
+                      const currentWeight =
+                        asset.price !== null &&
+                        Number.isFinite(asset.price) &&
+                        currentMarketValue > 0
+                          ? (asset.quantity * asset.price / currentMarketValue) * 100
+                          : null;
+                      const goal = parseAssetGoalInput(goalInputs[asset.ticker] ?? "");
+                      const difference =
+                        currentWeight !== null &&
+                        goal !== null &&
+                        Number.isFinite(goal)
+                          ? currentWeight - goal
+                          : null;
+                      return (
+                        <tr key={ticker}>
+                          <td>
+                            <strong>{ticker}</strong>
+                            <span className="wallet-asset-goal-name">
+                              {asset.name || "Nome não disponível"}
+                            </span>
+                          </td>
+                          <td>{asset.assetClass}</td>
+                          <td className="align-right">
+                            {asset.quoteLoading && asset.price === null
+                              ? <span className="market-skeleton" aria-label="Carregando peso atual" />
+                              : formatSharePercentage(currentWeight)}
+                          </td>
+                          <td>
+                            <label className="wallet-asset-goal-field">
+                              <span className="sr-only">Minha meta para {ticker}</span>
+                              <input
+                                type="text"
+                                inputMode="decimal"
+                                placeholder={
+                                  assetGoals[ticker] === undefined
+                                    ? "Não definida"
+                                    : "0 a 100"
+                                }
+                                value={goalInputs[asset.ticker] ?? ""}
+                                aria-label={`Minha meta percentual para ${ticker}`}
+                                aria-invalid={Number.isNaN(goal)}
+                                disabled={isSaving}
+                                onChange={(event) => {
+                                  const inputValue = event.target.value;
+                                  if (!/^[\d.,]*$/.test(inputValue)) return;
+                                  setGoalInputs((current) => ({
+                                    ...current,
+                                    [asset.ticker]: inputValue,
+                                  }));
+                                  setSaveError("");
+                                  setSaveSuccess("");
+                                }}
+                              />
+                              <span>%</span>
+                            </label>
+                          </td>
+                          <td className="align-right">
+                            {formatPercentagePoints(difference)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <div className="wallet-asset-goal-cards">
+                {currentAssets.map((asset) => {
+                  const ticker = asset.ticker.trim().toUpperCase();
+                  const currentWeight =
+                    asset.price !== null &&
+                    Number.isFinite(asset.price) &&
+                    currentMarketValue > 0
+                      ? (asset.quantity * asset.price / currentMarketValue) * 100
+                      : null;
+                  const goal = parseAssetGoalInput(goalInputs[asset.ticker] ?? "");
+                  const difference =
+                    currentWeight !== null &&
+                    goal !== null &&
+                    Number.isFinite(goal)
+                      ? currentWeight - goal
+                      : null;
+                  return (
+                    <article className="wallet-asset-goal-card" key={ticker}>
+                      <header>
+                        <div>
+                          <strong>{ticker}</strong>
+                          <span>{asset.name || "Nome não disponível"}</span>
+                        </div>
+                        <span>{asset.assetClass}</span>
+                      </header>
+                      <div className="wallet-asset-goal-card-values">
+                        <span>Peso atual <strong>{formatSharePercentage(currentWeight)}</strong></span>
+                        <span>Diferença <strong>{formatPercentagePoints(difference)}</strong></span>
+                      </div>
+                      <label className="wallet-asset-goal-field">
+                        <span>Minha meta</span>
+                        <span className="wallet-asset-goal-input">
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            placeholder={
+                              assetGoals[ticker] === undefined
+                                ? "Não definida"
+                                : "0 a 100"
+                            }
+                            value={goalInputs[asset.ticker] ?? ""}
+                            aria-label={`Minha meta percentual para ${ticker}`}
+                            aria-invalid={Number.isNaN(goal)}
+                            disabled={isSaving}
+                            onChange={(event) => {
+                              const inputValue = event.target.value;
+                              if (!/^[\d.,]*$/.test(inputValue)) return;
+                              setGoalInputs((current) => ({
+                                ...current,
+                                [asset.ticker]: inputValue,
+                              }));
+                              setSaveError("");
+                              setSaveSuccess("");
+                            }}
+                          />
+                          <span>%</span>
+                        </span>
+                      </label>
+                    </article>
+                  );
+                })}
+              </div>
+
+              {heldClasses.map((assetClass) => {
+                const key = assetClassGoalKey[assetClass];
+                const target = classGoals[key];
+                if (target === undefined) return null;
+                const allocated = classTotals.get(key) ?? 0;
+                const remaining = Math.max(0, target - allocated);
+                return (
+                  <p className="wallet-asset-class-summary" key={key}>
+                    <strong>{assetClassDisplayName[key]}</strong>
+                    <span>Meta da classe: {formatSharePercentage(target)}</span>
+                    <span>Distribuído entre ativos: {formatSharePercentage(allocated)}</span>
+                    <span>Ainda não distribuído: {formatSharePercentage(remaining)}</span>
+                  </p>
+                );
+              })}
+
+              {hasMissingClassGoals && (
+                <p className="wallet-asset-goals-error" role="alert">
+                  Defina uma meta para cada classe dos ativos antes de salvar.
+                  {" "}<Link href="/planejar-aporte">Definir minha estratégia</Link>
+                </p>
+              )}
+              {invalidAssetGoal && (
+                <p className="wallet-asset-goals-error" role="alert">
+                  Informe metas entre 0% e 100%, com até duas casas decimais.
+                </p>
+              )}
+              {exceededClass && (
+                <p className="wallet-asset-goals-error" role="alert">
+                  As metas dos ativos de {assetClassDisplayName[exceededClass.key]} somam{" "}
+                  {formatSharePercentage(exceededClass.total)}, mas sua meta para{" "}
+                  {assetClassDisplayName[exceededClass.key]} é{" "}
+                  {formatSharePercentage(exceededClass.target)}.
+                </p>
+              )}
+              {hasUnsavedChanges && (
+                <p className="wallet-asset-goals-unsaved" role="status">
+                  Alterações não salvas
+                </p>
+              )}
+              {saveError && (
+                <p className="wallet-asset-goals-error" role="alert">{saveError}</p>
+              )}
+              {saveSuccess && (
+                <p className="wallet-asset-goals-success" role="status">
+                  {saveSuccess}
+                </p>
+              )}
+              <button
+                className="primary-button"
+                type="button"
+                disabled={!canSave}
+                onClick={() => void handleSaveAssetGoals()}
+              >
+                {isSaving ? "Salvando metas..." : "Salvar metas"}
+              </button>
+            </>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 function WalletPageContent({
   assets,
   movements,
+  userId,
+  walletId,
   totalInvested,
   currentMarketValue,
   quotedCost,
@@ -2023,6 +2519,8 @@ function WalletPageContent({
 }: {
   assets: DisplayAsset[];
   movements: InvestmentMovement[];
+  userId: string;
+  walletId: string;
   totalInvested: number;
   currentMarketValue: number;
   quotedCost: number;
@@ -2325,6 +2823,13 @@ function WalletPageContent({
               </>
             )}
           </section>
+
+          <AssetGoalsSection
+            assets={assets}
+            currentMarketValue={currentMarketValue}
+            userId={userId}
+            walletId={walletId}
+          />
 
           <div className="wallet-insights-grid">
             <section className="panel wallet-insight-panel" aria-labelledby="class-distribution-title">
@@ -4215,6 +4720,8 @@ export function Dashboard({
             <WalletPageContent
               assets={displayPortfolio}
               movements={movements}
+              userId={authStatus.user.id}
+              walletId={walletId ?? ""}
               totalInvested={totalInvested}
               currentMarketValue={currentMarketValue}
               quotedCost={quotedCost}
