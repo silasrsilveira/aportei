@@ -43,6 +43,7 @@ import { usePlan, type UserPlan } from "@/app/providers/plan-provider";
 import { validateAssetAddition } from "@/lib/plan-validation";
 import { hasFeature, type PlanType } from "@/lib/plans";
 import { UpgradePrompt } from "./upgrade-prompt";
+import { ExpensesPage } from "./expenses-page";
 
 type IconName =
   | "overview"
@@ -197,14 +198,7 @@ type DisplayAsset = PortfolioAsset & {
   quoteLoading: boolean;
 };
 
-const initialAssets: PortfolioAsset[] = [
-  { ticker: "PETR4", name: "Petrobras", assetClass: "Ação", quantity: 120, average: 34.8, price: 38.42 },
-  { ticker: "BBAS3", name: "Banco do Brasil", assetClass: "Ação", quantity: 200, average: 25.1, price: 28.76 },
-  { ticker: "WEGE3", name: "WEG", assetClass: "Ação", quantity: 80, average: 36.4, price: 42.15 },
-  { ticker: "ITSA4", name: "Itaúsa", assetClass: "Ação", quantity: 350, average: 9.85, price: 10.92 },
-  { ticker: "HGLG11", name: "CSHG Logística", assetClass: "FII", quantity: 24, average: 158.2, price: 164.9 },
-  { ticker: "MXRF11", name: "Maxi Renda", assetClass: "FII", quantity: 410, average: 10.12, price: 10.38 },
-];
+const initialAssets: PortfolioAsset[] = [];
 
 const currencyFormatter = new Intl.NumberFormat("pt-BR", {
   style: "currency",
@@ -1399,47 +1393,16 @@ function EvolutionChart() {
 }
 
 function AllocationCard({ isDemonstration }: { isDemonstration: boolean }) {
-  if (!isDemonstration) {
-    return (
-      <section className="panel allocation-panel" aria-labelledby="allocation-title">
-        <SectionHeading
-          id="allocation-title"
-          title="Alocação da carteira"
-          description="Distribuição por classe de ativo"
-        />
-        <p className="portfolio-unavailable">
-          A composição será exibida quando os dados da carteira estiverem disponíveis.
-        </p>
-      </section>
-    );
-  }
-
   return (
     <section className="panel allocation-panel" aria-labelledby="allocation-title">
       <SectionHeading
         id="allocation-title"
         title="Alocação da carteira"
         description="Distribuição por classe de ativo"
-        action={<button className="icon-button" aria-label="Mais opções da alocação">···</button>}
       />
-      <div className="allocation-content">
-        <div className="donut-chart" role="img" aria-label="Ações 40%, FIIs 30%, Renda Fixa 20% e ETFs 10%">
-          <div className="donut-center">
-            <span>Total investido</span>
-            <strong>R$ 108,5 mil</strong>
-          </div>
-        </div>
-        <div className="allocation-legend">
-          {allocation.map((item) => (
-            <div className="allocation-item" key={item.label}>
-              <span className="legend-name"><i style={{ backgroundColor: item.color }} />{item.label}</span>
-              <strong>{item.value}</strong>
-              <div className="allocation-track"><span style={{ width: item.width, backgroundColor: item.color }} /></div>
-            </div>
-          ))}
-        </div>
-      </div>
-      <a className="text-link" href="#assets">Ver composição detalhada <Icon name="arrow" size={15} /></a>
+      <p className="portfolio-unavailable">
+        A composição será exibida quando os dados da carteira estiverem disponíveis.
+      </p>
     </section>
   );
 }
@@ -1842,7 +1805,7 @@ function MovementHistoryModal({
   );
 }
 
-function NextContributionCard({ isDemonstration }: { isDemonstration: boolean }) {
+function NextContributionCard() {
   return (
     <section className="contribution-card" id="planning">
       <div className="contribution-decoration decoration-one" />
@@ -1851,16 +1814,10 @@ function NextContributionCard({ isDemonstration }: { isDemonstration: boolean })
         <span className="eyebrow"><span className="sparkle">✳</span> ORGANIZE SEU FUTURO</span>
         <h2>Seu próximo aporte</h2>
         <p>
-          {isDemonstration ? (
-            <>Você tem <strong>R$ 1.500 disponíveis</strong> para investir?</>
-          ) : (
-            <>Planeje seus próximos aportes com base na sua carteira.</>
-          )}
+          Planeje seus próximos aportes com base na sua carteira.
         </p>
         <span className="contribution-detail">
-          {isDemonstration
-            ? "Veja quais partes da sua carteira estão abaixo das metas definidas por você."
-            : "As cotações e metas serão disponibilizadas em uma próxima etapa."}
+          As cotações e metas serão disponibilizadas em uma próxima etapa.
         </span>
         <a className="contribution-button" href="#goals">Planejar meu aporte <Icon name="arrow" size={16} /></a>
       </div>
@@ -4712,7 +4669,7 @@ function AllocationPlannerPage({
 export function Dashboard({
   view = "overview",
 }: {
-  view?: "overview" | "portfolio" | "planner";
+  view?: "overview" | "portfolio" | "planner" | "expenses";
 }) {
   const router = useRouter();
   const { userPlan } = usePlan();
@@ -4739,6 +4696,7 @@ export function Dashboard({
   const [isLegalModalOpen, setIsLegalModalOpen] = useState(false);
   const [legalSyncCompleted, setLegalSyncCompleted] = useState(false);
   const [checkoutNotice, setCheckoutNotice] = useState<"success" | "canceled" | null>(null);
+  const [monthlyExpenses, setMonthlyExpenses] = useState(0);
   const marketQuoteResultsRef = useRef(new Map<string, MarketQuoteResult>());
   const marketQuoteRequestsRef = useRef(new Map<string, Promise<MarketQuoteResult>>());
 
@@ -4906,6 +4864,37 @@ export function Dashboard({
       active = false;
     };
   }, [authStatus, legalSyncCompleted]);
+
+  // Load monthly expenses from localStorage
+  useEffect(() => {
+    const loadMonthlyExpenses = () => {
+      if (typeof window === "undefined") return;
+      const storageKey = "aportei_gastos";
+      const data = localStorage.getItem(storageKey);
+      if (!data) {
+        setMonthlyExpenses(0);
+        return;
+      }
+      try {
+        const expenses = JSON.parse(data);
+        const currentMonth = new Date().toISOString().slice(0, 7);
+        const monthTotal = expenses
+          .filter((e: { date: string; amount: number }) => e.date.startsWith(currentMonth))
+          .reduce((sum: number, e: { amount: number }) => sum + e.amount, 0);
+        setMonthlyExpenses(monthTotal);
+      } catch {
+        setMonthlyExpenses(0);
+      }
+    };
+    
+    loadMonthlyExpenses();
+    
+    // Listen for storage changes
+    const handleStorageChange = () => loadMonthlyExpenses();
+    window.addEventListener("storage", handleStorageChange);
+    
+    return () => window.removeEventListener("storage", handleStorageChange);
+  }, []);
 
   const authenticatedUserId =
     authStatus.status === "authenticated" ? authStatus.user.id : null;
@@ -5287,12 +5276,14 @@ export function Dashboard({
             ? "/carteira"
             : view === "planner"
               ? "/planejar-aporte"
-              : "/dashboard"
+              : view === "expenses"
+                ? "/gastos"
+                : "/dashboard"
         }
       />
       <main
         className="main-content"
-        id={view === "overview" ? "overview" : view === "portfolio" ? "portfolio" : "planning"}
+        id={view === "overview" ? "overview" : view === "portfolio" ? "portfolio" : view === "expenses" ? "expenses" : "planning"}
       >
         <header className="topbar">
           <div className="breadcrumb">
@@ -5303,7 +5294,9 @@ export function Dashboard({
                 ? "Minha Carteira"
                 : view === "planner"
                   ? "Planejar Aporte"
-                  : "Visão geral"}
+                  : view === "expenses"
+                    ? "Meus Gastos"
+                    : "Visão geral"}
             </strong>
           </div>
           <div className="topbar-actions">
@@ -5349,7 +5342,7 @@ export function Dashboard({
 
           {isDemonstration && (
             <p className="demonstration-notice" role="note">
-              Dados demonstrativos — registre seu primeiro investimento para começar sua carteira.
+              Sua carteira ainda está vazia. Registre seu primeiro investimento para começar.
             </p>
           )}
           {portfolioNotice && (
@@ -5369,49 +5362,40 @@ export function Dashboard({
             <MetricCard
               label="Patrimônio total"
               value={
-                isDemonstration
-                  ? "R$ 127.450,80"
-                  : quotedAssets.length > 0
-                    ? formatCurrency(currentMarketValue)
-                    : "—"
+                quotedAssets.length > 0
+                  ? formatCurrency(currentMarketValue)
+                  : "R$ 0,00"
               }
-              note={
-                isDemonstration
-                  ? <><span className="mini-trend">↗ 8,2%</span> vs. mês anterior</>
-                  : "Soma dos ativos com cotação disponível"
-              }
+              note="Soma dos ativos com cotação disponível"
               icon="wallet"
               iconClass="metric-icon-green"
-              trend={isDemonstration ? "↗ 17,47%" : undefined}
-              loading={!isDemonstration && marketFieldsLoading}
+              loading={marketFieldsLoading}
             />
             <MetricCard
               label="Total investido"
-              value={isDemonstration ? "R$ 108.500,00" : formatCurrency(totalInvested)}
+              value={formatCurrency(totalInvested)}
               note="Valor aplicado na carteira"
               icon="assets"
               iconClass="metric-icon-blue"
             />
             <MetricCard
               label="Rentabilidade"
-              value={isDemonstration ? "+17,47%" : formatPercentage(totalMarketReturn)}
-              note={
-                isDemonstration
-                  ? "Acima do CDI no período"
-                  : "Sobre ativos com cotação disponível"
-              }
+              value={formatPercentage(totalMarketReturn)}
+              note="Sobre ativos com cotação disponível"
               icon="overview"
               iconClass="metric-icon-purple"
-              trend={isDemonstration ? "↗ 2,4%" : undefined}
-              loading={!isDemonstration && marketFieldsLoading}
+              loading={marketFieldsLoading}
             />
-            <MetricCard
-              label="Proventos acumulados"
-              value={isDemonstration ? "R$ 8.740,20" : "—"}
-              note={isDemonstration ? "Recebidos ao longo do ano" : "Sem movimentações de proventos"}
-              icon="income"
-              iconClass="metric-icon-gold"
-            />
+            <Link href="/gastos" style={{ textDecoration: "none" }}>
+              <article className="metric-card">
+                <div className="metric-top">
+                  <span className="metric-icon metric-icon-orange"><Icon name="expenses" size={19} /></span>
+                </div>
+                <p className="metric-label">Gastos do mês</p>
+                <p className="metric-value">{formatCurrency(monthlyExpenses)}</p>
+                <p className="metric-note">Acompanhe seus gastos</p>
+              </article>
+            </Link>
           </section>
 
           <div className="overview-grid">
@@ -5420,23 +5404,10 @@ export function Dashboard({
                 id="evolution-title"
                 title="Evolução do patrimônio"
                 description="Acompanhe o crescimento da sua carteira"
-                action={
-                  isDemonstration
-                    ? <button className="period-select">Este ano <Icon name="chevron" size={14} /></button>
-                    : undefined
-                }
               />
-              {isDemonstration ? (
-                <>
-                  <div className="chart-summary"><strong>R$ 127.450,80</strong><span className="chart-growth">↗ 17,47%</span></div>
-                  <p className="chart-caption">+ R$ 18.950,80 no período</p>
-                  <EvolutionChart />
-                </>
-              ) : (
-                <p className="portfolio-unavailable">
-                  A evolução será exibida quando houver cotações de mercado disponíveis.
-                </p>
-              )}
+              <p className="portfolio-unavailable">
+                A evolução será exibida quando houver cotações de mercado disponíveis.
+              </p>
             </section>
             <AllocationCard isDemonstration={isDemonstration} />
           </div>
@@ -5447,7 +5418,7 @@ export function Dashboard({
             onShowMovements={() => setIsHistoryOpen(true)}
             onSelectAsset={setSelectedAssetTicker}
           />
-          <NextContributionCard isDemonstration={isDemonstration} />
+          <NextContributionCard />
           <footer className="dashboard-footer">Seus dados são privados e estão sempre sob seu controle. <span>APORTEI <b>·</b> 2026</span></footer>
             </>
           ) : view === "portfolio" ? (
@@ -5468,6 +5439,8 @@ export function Dashboard({
               onSelectAsset={setSelectedAssetTicker}
               userPlan={userPlan}
             />
+          ) : view === "expenses" ? (
+            <ExpensesPage />
           ) : (
             walletId ? (
               <AllocationPlannerPage
