@@ -21,6 +21,8 @@ interface PlanContextType {
 
 const PlanContext = createContext<PlanContextType | undefined>(undefined);
 
+export { PlanContext };
+
 export function PlanProvider({ children }: { children: React.ReactNode }) {
   const [userPlan, setUserPlan] = useState<UserPlan | null>(null);
   const [isLoading, setIsLoading] = useState(true);

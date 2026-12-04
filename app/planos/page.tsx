@@ -1,6 +1,6 @@
 import { PLANS, getAllFeatures, getFeatureLabel, isFeatureComingSoon } from "@/lib/plans";
 import Link from "next/link";
-import { CheckoutButton } from "@/app/components/checkout-button";
+import { PlanCardCTA } from "@/app/components/plan-card-cta";
 
 export const metadata = {
   title: "Planos | Aportei",
@@ -47,29 +47,17 @@ export default async function PlansPage() {
         {/* Plans Grid */}
         <div className="mb-16 grid gap-8 md:grid-cols-3">
           {Object.values(PLANS).map((plan) => {
-            // User plan is loaded client-side, so we can't highlight it here
-            const isCurrentPlan = false;
-
             return (
               <div
                 key={plan.id}
-                className={`rounded-xl border-2 transition-all ${
-                  isCurrentPlan
-                    ? "border-blue-500 bg-blue-50 shadow-lg"
-                    : "border-slate-200 bg-white shadow-md hover:shadow-lg"
-                }`}
+                className="rounded-xl border-2 border-slate-200 bg-white shadow-md transition-all hover:shadow-lg"
               >
                 {/* Plan Header */}
                 <div className="border-b border-slate-200 p-6">
-                  <div className="mb-4 flex items-center justify-between">
+                  <div className="mb-4">
                     <h3 className="text-2xl font-bold text-gray-900">
                       {plan.nome}
                     </h3>
-                    {isCurrentPlan && (
-                      <span className="rounded-full bg-blue-600 px-3 py-1 text-sm font-medium text-white">
-                        Seu plano atual
-                      </span>
-                    )}
                   </div>
                   <div className="mb-2 text-3xl font-bold text-blue-600">
                     {plan.precoExibido}
@@ -244,24 +232,7 @@ export default async function PlansPage() {
                 </div>
 
                 {/* CTA */}
-                {!isCurrentPlan && (
-                  <div className="border-t border-slate-200 p-6">
-                    {plan.id === "free" ? (
-                      <button
-                        disabled
-                        className="w-full rounded-lg bg-gray-300 px-6 py-3 text-base font-medium text-gray-500 cursor-not-allowed"
-                      >
-                        Seu plano atual
-                      </button>
-                    ) : (
-                      <CheckoutButton
-                        planId={plan.id}
-                        planNome={plan.nome}
-                        isDisabled={false}
-                      />
-                    )}
-                  </div>
-                )}
+                <PlanCardCTA planId={plan.id} planNome={plan.nome} />
               </div>
             );
           })}

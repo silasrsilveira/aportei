@@ -154,8 +154,21 @@ async function handleSubscriptionDeleted(
 ): Promise<{ success: boolean; statusCode: number }> {
   const subscription = event.data.object as Stripe.Subscription;
   const subscriptionId = subscription.id;
+  const cancelAtPeriodEnd = subscription.cancel_at_period_end;
 
-  console.log("Subscription deleted webhook:", { subscriptionId });
+  console.log("Subscription deleted webhook:", {
+    subscriptionId,
+    cancelAtPeriodEnd,
+  });
+
+  // Se cancel_at_period_end=true, o usuário mantém acesso até fim do período
+  // Apenas definir como canceled se a assinatura foi realmente encerrada
+  if (cancelAtPeriodEnd) {
+    console.log("Subscription marked for cancellation at period end, keeping active", {
+      subscriptionId,
+    });
+    return { success: true, statusCode: 200 };
+  }
 
   const supabase = createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
