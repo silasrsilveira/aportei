@@ -1,6 +1,6 @@
 import Stripe from "stripe";
 import { NextRequest, NextResponse } from "next/server";
-import { getSupabaseServerClient } from "@/lib/supabase/server";
+import { createClient } from "@supabase/supabase-js";
 
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!);
 
@@ -22,41 +22,47 @@ function mapStripeStatusToApp(stripeStatus: string): SubscriptionStatus {
 }
 
 async function handleCheckoutSessionCompleted(
-  event: Stripe.Event,
-  supabase: ReturnType<typeof getSupabaseServerClient>
-) {
+  event: Stripe.Event
+): Promise<{ success: boolean; statusCode: number }> {
   const session = event.data.object as Stripe.Checkout.Session;
 
   if (session.mode !== "subscription") {
     console.log("Checkout session não é subscription, ignorando");
-    return;
+    return { success: true, statusCode: 200 };
   }
 
   const userId =
-    session.metadata?.user_id || session.client_reference_id;
+    session.metadata?.user_id ??
+    session.client_reference_id;
 
   if (!userId) {
-    console.error(
-      "checkout.session.completed: user_id não encontrado em metadata ou client_reference_id"
-    );
-    return;
+    console.error("checkout.session.completed: userId não encontrado");
+    return { success: false, statusCode: 500 };
   }
 
   const customerId = session.customer as string;
   const subscriptionId = session.subscription as string;
 
   if (!customerId || !subscriptionId) {
-    console.error(
-      "checkout.session.completed: customer_id ou subscription_id ausentes"
-    );
-    return;
+    console.error("checkout.session.completed: customer ou subscription ausentes");
+    return { success: false, statusCode: 500 };
   }
 
-  console.log(
-    `Atualizando profile para user_id=${userId} com customer=${customerId}, subscription=${subscriptionId}`
+  // Log de diagnóstico (SEM SECRETS)
+  console.log("Checkout webhook:", {
+    eventType: event.type,
+    userId,
+    hasCustomer: Boolean(customerId),
+    hasSubscription: Boolean(subscriptionId),
+  });
+
+  // Criar cliente Supabase com service role key
+  const supabase = createClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.SUPABASE_SERVICE_ROLE_KEY!
   );
 
-  const { error } = await supabase
+  const { data, error } = await supabase
     .from("profiles")
     .update({
       plano: "plus",
@@ -64,25 +70,56 @@ async function handleCheckoutSessionCompleted(
       stripe_customer_id: customerId,
       stripe_subscription_id: subscriptionId,
     })
-    .eq("id", userId);
+    .eq("id", userId)
+    .select("id, plano, plano_status")
+    .single();
 
   if (error) {
-    console.error("Erro ao atualizar profile após checkout:", error);
-  } else {
-    console.log(`✓ Profile atualizado com sucesso para user_id=${userId}`);
+    console.error("Supabase profile update error:", {
+      code: error.code,
+      message: error.message,
+      details: error.details,
+      hint: error.hint,
+    });
+    return { success: false, statusCode: 500 };
   }
+
+  if (!data) {
+    console.error("checkout.session.completed: nenhuma linha retornada", {
+      userId,
+    });
+    return { success: false, statusCode: 500 };
+  }
+
+  // Validar que os dados foram realmente atualizados
+  if (data.plano !== "plus" || data.plano_status !== "active") {
+    console.error("checkout.session.completed: dados inconsistentes", {
+      userId,
+      plano: data.plano,
+      plano_status: data.plano_status,
+    });
+    return { success: false, statusCode: 500 };
+  }
+
+  console.log("✓ Checkout completed successfully", { userId });
+  return { success: true, statusCode: 200 };
 }
 
 async function handleSubscriptionUpdated(
-  event: Stripe.Event,
-  supabase: ReturnType<typeof getSupabaseServerClient>
-) {
+  event: Stripe.Event
+): Promise<{ success: boolean; statusCode: number }> {
   const subscription = event.data.object as Stripe.Subscription;
   const subscriptionId = subscription.id;
   const newStatus = mapStripeStatusToApp(subscription.status);
 
-  console.log(
-    `Atualizando assinatura ${subscriptionId} para status=${newStatus}`
+  console.log("Subscription updated webhook:", {
+    subscriptionId,
+    newStatus,
+  });
+
+  const supabase = createClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.SUPABASE_SERVICE_ROLE_KEY!
   );
 
   const { data, error } = await supabase
@@ -94,26 +131,36 @@ async function handleSubscriptionUpdated(
     .select("id");
 
   if (error) {
-    console.error("Erro ao atualizar status de assinatura:", error);
-  } else if (data && data.length > 0) {
-    console.log(
-      `✓ Assinatura atualizada para ${data[0].id}: ${newStatus}`
-    );
-  } else {
-    console.warn(
-      `Nenhum profile encontrado com subscription_id=${subscriptionId}`
-    );
+    console.error("Supabase subscription update error:", {
+      code: error.code,
+      message: error.message,
+      details: error.details,
+      hint: error.hint,
+    });
+    return { success: false, statusCode: 500 };
   }
+
+  if (!data || data.length === 0) {
+    console.warn("No profile found for subscription", { subscriptionId });
+    return { success: true, statusCode: 200 };
+  }
+
+  console.log("✓ Subscription updated", { subscriptionId, newStatus });
+  return { success: true, statusCode: 200 };
 }
 
 async function handleSubscriptionDeleted(
-  event: Stripe.Event,
-  supabase: ReturnType<typeof getSupabaseServerClient>
-) {
+  event: Stripe.Event
+): Promise<{ success: boolean; statusCode: number }> {
   const subscription = event.data.object as Stripe.Subscription;
   const subscriptionId = subscription.id;
 
-  console.log(`Downgrading para FREE: subscription_id=${subscriptionId}`);
+  console.log("Subscription deleted webhook:", { subscriptionId });
+
+  const supabase = createClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.SUPABASE_SERVICE_ROLE_KEY!
+  );
 
   const { data, error } = await supabase
     .from("profiles")
@@ -125,32 +172,40 @@ async function handleSubscriptionDeleted(
     .select("id");
 
   if (error) {
-    console.error("Erro ao fazer downgrade de assinatura:", error);
-  } else if (data && data.length > 0) {
-    console.log(
-      `✓ Downgrade realizado para ${data[0].id}: free/canceled`
-    );
-  } else {
-    console.warn(
-      `Nenhum profile encontrado com subscription_id=${subscriptionId}`
-    );
+    console.error("Supabase subscription delete error:", {
+      code: error.code,
+      message: error.message,
+      details: error.details,
+      hint: error.hint,
+    });
+    return { success: false, statusCode: 500 };
   }
+
+  if (!data || data.length === 0) {
+    console.warn("No profile found for subscription downgrade", { subscriptionId });
+    return { success: true, statusCode: 200 };
+  }
+
+  console.log("✓ Subscription downgraded to free", { subscriptionId });
+  return { success: true, statusCode: 200 };
 }
 
 async function handleInvoicePaymentFailed(
-  event: Stripe.Event,
-  supabase: ReturnType<typeof getSupabaseServerClient>
-) {
+  event: Stripe.Event
+): Promise<{ success: boolean; statusCode: number }> {
   const invoice = event.data.object as unknown as { subscription?: string };
   const subscriptionId = invoice.subscription;
 
   if (!subscriptionId) {
-    console.log("Invoice sem subscription, ignorando");
-    return;
+    console.log("Invoice payment failed: no subscription");
+    return { success: true, statusCode: 200 };
   }
 
-  console.log(
-    `Marcando assinatura ${subscriptionId} como past_due (pagamento falhou)`
+  console.log("Invoice payment failed webhook:", { subscriptionId });
+
+  const supabase = createClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.SUPABASE_SERVICE_ROLE_KEY!
   );
 
   const { data, error } = await supabase
@@ -162,16 +217,22 @@ async function handleInvoicePaymentFailed(
     .select("id");
 
   if (error) {
-    console.error("Erro ao atualizar status de pagamento falho:", error);
-  } else if (data && data.length > 0) {
-    console.log(
-      `✓ Status atualizado para ${data[0].id}: past_due`
-    );
-  } else {
-    console.warn(
-      `Nenhum profile encontrado com subscription_id=${subscriptionId}`
-    );
+    console.error("Supabase payment failed update error:", {
+      code: error.code,
+      message: error.message,
+      details: error.details,
+      hint: error.hint,
+    });
+    return { success: false, statusCode: 500 };
   }
+
+  if (!data || data.length === 0) {
+    console.warn("No profile found for subscription", { subscriptionId });
+    return { success: true, statusCode: 200 };
+  }
+
+  console.log("✓ Subscription marked as past_due", { subscriptionId });
+  return { success: true, statusCode: 200 };
 }
 
 export async function POST(req: NextRequest) {
@@ -214,49 +275,55 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    console.log(`[Webhook] Evento recebido: ${event.type}`);
-
-    // Inicializar cliente Supabase para operações server-side
-    let supabase: ReturnType<typeof getSupabaseServerClient> | null = null;
+    console.log(`[Webhook] Event type: ${event.type}`);
 
     // Processar eventos reconhecidos
+    let result: { success: boolean; statusCode: number } = {
+      success: true,
+      statusCode: 200,
+    };
+
     switch (event.type) {
       case "checkout.session.completed": {
-        supabase = getSupabaseServerClient();
-        await handleCheckoutSessionCompleted(event, supabase);
+        result = await handleCheckoutSessionCompleted(event);
         break;
       }
 
       case "customer.subscription.updated": {
-        supabase = getSupabaseServerClient();
-        await handleSubscriptionUpdated(event, supabase);
+        result = await handleSubscriptionUpdated(event);
         break;
       }
 
       case "customer.subscription.deleted": {
-        supabase = getSupabaseServerClient();
-        await handleSubscriptionDeleted(event, supabase);
+        result = await handleSubscriptionDeleted(event);
         break;
       }
 
       case "invoice.payment_failed": {
-        supabase = getSupabaseServerClient();
-        await handleInvoicePaymentFailed(event, supabase);
+        result = await handleInvoicePaymentFailed(event);
         break;
       }
 
       default:
-        console.log(`Evento não reconhecido: ${event.type} (ignorado)`);
-        // Retornar sucesso mesmo para eventos não reconhecidos
-        // (Stripe espera 2xx para não reenviar)
+        console.log(`Unrecognized event type: ${event.type}`);
         break;
     }
 
-    return NextResponse.json({ received: true });
+    if (!result.success) {
+      return NextResponse.json(
+        { error: "Failed to process event" },
+        { status: result.statusCode }
+      );
+    }
+
+    return NextResponse.json({ received: true }, { status: result.statusCode });
   } catch (error) {
-    console.error("Erro ao processar webhook Stripe:", error);
+    console.error("Stripe webhook error:", {
+      name: error instanceof Error ? error.name : "Unknown",
+      message: error instanceof Error ? error.message : String(error),
+    });
     return NextResponse.json(
-      { error: "Erro ao processar webhook" },
+      { error: "Failed to process webhook" },
       { status: 500 }
     );
   }
