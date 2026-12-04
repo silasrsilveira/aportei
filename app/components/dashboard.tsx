@@ -161,15 +161,21 @@ function Icon({
   );
 }
 
-const navigation: { label: string; icon: IconName; href: string }[] = [
-  { label: "Visão Geral", icon: "overview", href: "/dashboard" },
-  { label: "Minha Carteira", icon: "wallet", href: "/carteira" },
-  { label: "Ativos", icon: "assets", href: "#assets" },
-  { label: "Proventos", icon: "income", href: "#income" },
-  { label: "Planejar Aporte", icon: "plan", href: "/planejar-aporte" },
-  { label: "Metas", icon: "goals", href: "#goals" },
-  { label: "Relatórios", icon: "reports", href: "#reports" },
-  { label: "Meus Gastos", icon: "expenses", href: "/gastos" },
+const navigation: { label: string; icon: IconName; href: string; section: string }[] = [
+  // VISÃO GERAL
+  { label: "Dashboard", icon: "overview", href: "/dashboard", section: "VISÃO GERAL" },
+  // PATRIMÔNIO
+  { label: "Minha Carteira", icon: "wallet", href: "/carteira", section: "PATRIMÔNIO" },
+  { label: "Planejar Aporte", icon: "plan", href: "/planejar-aporte", section: "PATRIMÔNIO" },
+  { label: "Metas", icon: "goals", href: "#goals", section: "PATRIMÔNIO" },
+  { label: "Proventos", icon: "income", href: "#income", section: "PATRIMÔNIO" },
+  // FINANÇAS
+  { label: "Meus Gastos", icon: "expenses", href: "/gastos", section: "FINANÇAS" },
+  // ANÁLISES
+  { label: "Ativos", icon: "assets", href: "#assets", section: "ANÁLISES" },
+  { label: "Relatórios", icon: "reports", href: "#reports", section: "ANÁLISES" },
+  // CONTA
+  { label: "Configurações", icon: "settings", href: "#settings", section: "CONTA" },
 ];
 
 type AssetClass = "Ação" | "FII" | "ETF" | "Renda Fixa";
@@ -730,33 +736,24 @@ function Sidebar({
   userInitials: string;
   activeHref: string;
 }) {
-  const investmentItems = navigation.slice(0, 6);
-  const financeItems = navigation.slice(6);
+  // Group items by section
+  const sections: Record<string, typeof navigation> = {};
+  navigation.forEach((item) => {
+    if (!sections[item.section]) {
+      sections[item.section] = [];
+    }
+    sections[item.section].push(item);
+  });
 
   return (
     <>
       <aside className="sidebar">
         <Brand />
-        <div className="nav-caption">INVESTIMENTOS</div>
-        <nav className="navigation" aria-label="Menu principal">
-          {investmentItems.map((item) => (
-            <Link
-              className={`nav-link${item.href === activeHref ? " active" : ""}`}
-              href={item.href}
-              key={item.label}
-              aria-current={item.href === activeHref ? "page" : undefined}
-            >
-              <Icon name={item.icon} size={19} />
-              <span>{item.label}</span>
-              {item.label === "Planejar Aporte" && <span className="nav-new">NOVO</span>}
-            </Link>
-          ))}
-        </nav>
-        {financeItems.length > 0 && (
-          <>
-            <div className="nav-caption">FINANÇAS</div>
-            <nav className="navigation" aria-label="Menu de Finanças">
-              {financeItems.map((item) => (
+        {Object.entries(sections).map(([section, items]) => (
+          <div key={section}>
+            <div className="nav-caption">{section}</div>
+            <nav className="navigation" aria-label={`Menu ${section}`}>
+              {items.map((item) => (
                 <Link
                   className={`nav-link${item.href === activeHref ? " active" : ""}`}
                   href={item.href}
@@ -768,13 +765,9 @@ function Sidebar({
                 </Link>
               ))}
             </nav>
-          </>
-        )}
+          </div>
+        ))}
         <div className="sidebar-bottom">
-          <a className="nav-link" href="#settings">
-            <Icon name="settings" size={19} />
-            <span>Configurações</span>
-          </a>
           <div className="help-card">
             <span className="help-icon">?</span>
             <div>
@@ -795,18 +788,21 @@ function Sidebar({
       <div className="mobile-navigation">
         <Brand />
         <nav aria-label="Menu principal">
-          {navigation.slice(0, 5).map((item) => (
-            <Link
-              className={`mobile-nav-link${item.href === activeHref ? " active" : ""}`}
-              href={item.href}
-              key={item.label}
-              aria-label={item.label}
-              aria-current={item.href === activeHref ? "page" : undefined}
-            >
-              <Icon name={item.icon} size={19} />
-              <span>{item.label}</span>
-            </Link>
-          ))}
+          {Object.entries(sections)
+            .flatMap(([, items]) => items)
+            .slice(0, 5)
+            .map((item) => (
+              <Link
+                className={`mobile-nav-link${item.href === activeHref ? " active" : ""}`}
+                href={item.href}
+                key={item.label}
+                aria-label={item.label}
+                aria-current={item.href === activeHref ? "page" : undefined}
+              >
+                <Icon name={item.icon} size={19} />
+                <span>{item.label}</span>
+              </Link>
+            ))}
         </nav>
       </div>
     </>
@@ -2773,6 +2769,18 @@ function WalletPageContent({
               iconClass="metric-icon-gold"
               loading={marketFieldsLoading}
             />
+            <Link
+              href="/gastos"
+              className="metric-card metric-card-cta"
+              style={{ textDecoration: "none" }}
+            >
+              <div className="metric-card-content">
+                <div className="metric-card-label">Gastos do mês</div>
+                <div className="metric-card-value">—</div>
+                <div className="metric-card-note">Acompanhe seus gastos</div>
+              </div>
+              <div className="metric-card-action">Ver gastos →</div>
+            </Link>
           </section>
 
           <section className="panel wallet-positions-panel" aria-labelledby="wallet-positions-title">
