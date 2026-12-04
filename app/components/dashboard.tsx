@@ -59,7 +59,8 @@ type IconName =
   | "bell"
   | "chevron"
   | "close"
-  | "check";
+  | "check"
+  | "expenses";
 
 function Icon({
   name,
@@ -135,6 +136,12 @@ function Icon({
     chevron: <path d="m9 18 6-6-6-6" />,
     close: <path d="m18 6-12 12M6 6l12 12" />,
     check: <path d="m5 12 4 4L19 6" />,
+    expenses: (
+      <>
+        <rect x="3" y="3" width="18" height="18" rx="2" />
+        <path d="M7 8h10M7 12h10M7 16h7" />
+      </>
+    ),
   };
 
   return (
@@ -162,6 +169,7 @@ const navigation: { label: string; icon: IconName; href: string }[] = [
   { label: "Planejar Aporte", icon: "plan", href: "/planejar-aporte" },
   { label: "Metas", icon: "goals", href: "#goals" },
   { label: "Relatórios", icon: "reports", href: "#reports" },
+  { label: "Meus Gastos", icon: "expenses", href: "/gastos" },
 ];
 
 type AssetClass = "Ação" | "FII" | "ETF" | "Renda Fixa";
@@ -722,13 +730,16 @@ function Sidebar({
   userInitials: string;
   activeHref: string;
 }) {
+  const investmentItems = navigation.slice(0, 6);
+  const financeItems = navigation.slice(6);
+
   return (
     <>
       <aside className="sidebar">
         <Brand />
-        <div className="nav-caption">MENU PRINCIPAL</div>
+        <div className="nav-caption">INVESTIMENTOS</div>
         <nav className="navigation" aria-label="Menu principal">
-          {navigation.map((item) => (
+          {investmentItems.map((item) => (
             <Link
               className={`nav-link${item.href === activeHref ? " active" : ""}`}
               href={item.href}
@@ -741,6 +752,24 @@ function Sidebar({
             </Link>
           ))}
         </nav>
+        {financeItems.length > 0 && (
+          <>
+            <div className="nav-caption">FINANÇAS</div>
+            <nav className="navigation" aria-label="Menu de Finanças">
+              {financeItems.map((item) => (
+                <Link
+                  className={`nav-link${item.href === activeHref ? " active" : ""}`}
+                  href={item.href}
+                  key={item.label}
+                  aria-current={item.href === activeHref ? "page" : undefined}
+                >
+                  <Icon name={item.icon} size={19} />
+                  <span>{item.label}</span>
+                </Link>
+              ))}
+            </nav>
+          </>
+        )}
         <div className="sidebar-bottom">
           <a className="nav-link" href="#settings">
             <Icon name="settings" size={19} />
